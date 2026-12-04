@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.refainery.mess-imessage-probe</string>
+  <key>ProgramArguments</key><array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>__MESS_DIR__/source/probe-imessage.mjs</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>MESS_IMSG_BIN</key><string>/opt/homebrew/bin/imsg</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>__MESS_DIR__/probe-status.jsonl</string>
+  <key>StandardErrorPath</key><string>/dev/null</string>
+</dict></plist>

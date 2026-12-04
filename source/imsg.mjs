@@ -84,47 +84,67 @@ export function createImsgReader({ source, binary = '/opt/homebrew/bin/imsg' }) 
     return result;
   }
 
-  async function readHistory(conversation, { limit = 20 } = {}) {
-    checkLimit(limit);
+  function checkConversation(conversation) {
     if (!conversations.has(conversation)) throw new ImsgError('unknown-conversation');
-    const rows = await readRows(binary, ['history', '--chat-id', String(conversation.nativeId)], limit);
-    return rows.map(row => {
-      if (!positiveId(row.id) || !positiveId(row.chat_id) || !nonempty(row.created_at) ||
-          typeof row.is_from_me !== 'boolean' || !string(row.text) || !Array.isArray(row.attachments)) {
-        invalidOutput();
-      }
-      if (row.chat_id !== conversation.nativeId ||
-          (nonempty(row.chat_guid) && conversation.nativeGuid && row.chat_guid !== conversation.nativeGuid) ||
-          (nonempty(row.chat_identifier) && row.chat_identifier !== conversation.identifier) ||
-          (nonempty(row.service) && row.service.toLowerCase() !== 'imessage')) {
-        throw new ImsgError('conversation-mismatch');
-      }
-      const nativeGuid = nonempty(row.guid) ? row.guid : null;
-      return {
-        conversation, nativeId: row.id, nativeGuid,
-        sender: nonempty(row.sender) ? row.sender : null,
-        destinationCallerId: nonempty(row.destination_caller_id) ? row.destination_caller_id : null,
-        fromMe: row.is_from_me, createdAt: row.created_at, text: row.text,
-        replyToGuid: nonempty(row.reply_to_guid) ? row.reply_to_guid : null,
-        editedAt: nonempty(row.edited_at) ? row.edited_at : null,
-        unsentAt: nonempty(row.unsent_at) ? row.unsent_at : null,
-        attachments: row.attachments.map((attachment, index) => {
-          if (!record(attachment)) invalidOutput();
-          const mimeType = nonempty(attachment.mime_type) ? attachment.mime_type : null;
-          return {
-            id: createHash('sha256').update(JSON.stringify([
-              source, conversation.nativeId, conversation.nativeGuid, row.id, nativeGuid, index,
-            ])).digest('hex'),
-            kind: attachment.is_sticker === true ? 'sticker' : mimeType?.startsWith('image/') ? 'image' : 'attachment',
-            mimeType,
-            bytes: attachment.missing === true ? 'missing' : 'not-exposed',
-          };
-        }),
-      };
-    });
   }
 
-  return Object.freeze({ listConversations, readHistory });
+  function normalizeMessage(conversation, row) {
+    if (!record(row) || !positiveId(row.id) || !positiveId(row.chat_id) || !nonempty(row.created_at) ||
+        typeof row.is_from_me !== 'boolean' || !string(row.text) || !Array.isArray(row.attachments)) {
+      invalidOutput();
+    }
+    if (row.chat_id !== conversation.nativeId ||
+        (nonempty(row.chat_guid) && conversation.nativeGuid && row.chat_guid !== conversation.nativeGuid) ||
+        (nonempty(row.chat_identifier) && row.chat_identifier !== conversation.identifier) ||
+        (nonempty(row.service) && row.service.toLowerCase() !== 'imessage')) {
+      throw new ImsgError('conversation-mismatch');
+    }
+    const nativeGuid = nonempty(row.guid) ? row.guid : null;
+    return {
+      conversation, nativeId: row.id, nativeGuid,
+      sender: nonempty(row.sender) ? row.sender : null,
+      destinationCallerId: nonempty(row.destination_caller_id) ? row.destination_caller_id : null,
+      fromMe: row.is_from_me, createdAt: row.created_at, text: row.text,
+      replyToGuid: nonempty(row.reply_to_guid) ? row.reply_to_guid : null,
+      editedAt: nonempty(row.edited_at) ? row.edited_at : null,
+      unsentAt: nonempty(row.unsent_at) ? row.unsent_at : null,
+      attachments: row.attachments.map((attachment, index) => {
+        if (!record(attachment)) invalidOutput();
+        const mimeType = nonempty(attachment.mime_type) ? attachment.mime_type : null;
+        return {
+          id: createHash('sha256').update(JSON.stringify([
+            source, conversation.nativeId, conversation.nativeGuid, row.id, nativeGuid, index,
+          ])).digest('hex'),
+          kind: attachment.is_sticker === true ? 'sticker' : mimeType?.startsWith('image/') ? 'image' : 'attachment',
+          mimeType,
+          bytes: attachment.missing === true ? 'missing' : 'not-exposed',
+        };
+      }),
+    };
+  }
+
+  async function readHistory(conversation, { limit = 20 } = {}) {
+    checkLimit(limit);
+    checkConversation(conversation);
+    const rows = await readRows(binary, ['history', '--chat-id', String(conversation.nativeId)], limit);
+    return rows.map(row => normalizeMessage(conversation, row));
+  }
+
+  // Decoder only: the service does not launch a watcher yet. Unknown events
+  // fail closed rather than being mistaken for new rows that advance a cursor.
+  function decodeWatchLine(conversation, line) {
+    checkConversation(conversation);
+    if (!string(line) || Buffer.byteLength(line) > 4 * 1024 * 1024) invalidOutput();
+    let row;
+    try { row = JSON.parse(line); } catch { invalidOutput(); }
+    if (!record(row) || row.is_reaction ||
+        (row.type !== undefined && row.type !== 'edited' && row.type !== 'unsent') ||
+        (row.type === 'edited' && !nonempty(row.edited_at)) ||
+        (row.type === 'unsent' && !nonempty(row.unsent_at))) invalidOutput();
+    return { kind: row.type ?? 'insert', message: normalizeMessage(conversation, row) };
+  }
+
+  return Object.freeze({ listConversations, readHistory, decodeWatchLine });
 }
 
 export async function probeImsg({ binary, platform = process.platform } = {}) {
