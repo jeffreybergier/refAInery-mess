@@ -1,11 +1,11 @@
 # refAInery MESS
 
 Private messaging and PIM module for refAInery. The first slice is an internal,
-read-only iMessage adapter. It shells out directly to `imsg` on the Mac that
-owns the Messages store, without opening the Messages database itself or
-requiring myMessages. There is no listener or NOC endpoint. The bounded local
-cache and event reconciliation are exercised with fixtures only; the deployed
-probe does not start a watcher or open a cache.
+read-only iMessage adapter. MESS can run off-Mac and invoke `imsg` via SSH on
+the Mac that owns the Messages store. It doesn't open the Messages database
+itself or require myMessages or a custom Mac service. There is no listener or
+NOC endpoint. The bounded local cache and event reconciliation are exercised
+with fixtures only; the probe does not start a watcher or open a cache.
 
 ## Run
 
@@ -15,14 +15,17 @@ Use Node.js 22.19 or newer. No npm dependencies are required.
 npm test
 ```
 
-On the Mac, run this **from the same launch context as the intended MESS service**
-(same user, executable, and permissions). Running from a terminal or SSH alone
-only verifies that context. Set `MESS_IMSG_BIN` to the operator-trusted absolute
-path to the installed `imsg` if it differs from the default below:
+From the MESS host, set `MESS_IMSG_SSH_HOST` to a trusted hostname or alias
+from that host's SSH configuration. For example:
 
 ```sh
-MESS_IMSG_BIN=/opt/homebrew/bin/imsg node source/probe-imessage.mjs
+MESS_IMSG_SSH_HOST=messages-mac node source/probe-imessage.mjs
 ```
+
+SSH uses noninteractive authentication and requires an already verified host
+key. The Mac only needs its existing SSH access and `imsg`. Set `MESS_IMSG_BIN`
+if its absolute path on the Mac differs from `/opt/homebrew/bin/imsg`. With no
+SSH host configured, the probe can also run `imsg` locally on macOS.
 
 The probe reads a bounded sample of recent chats and at most one history row from
 an iMessage chat. It prints only status codes, not private records, paths, or
@@ -30,24 +33,18 @@ provider diagnostics. If no sampled chat is identified as iMessage, history
 remains unverified. A successful read says nothing about whether watches, sends,
 or reactions work. Failures are reported without making any security changes.
 
-### Local probe deployment
+### SSH probe verification
 
-Machine choice is deployment, not application config or chezmoi. The probe job
-is installed on the Messages Mac under `~/Library/LaunchAgents/` as
-`com.refainery.mess-imessage-probe.plist`, using the user's GUI `launchd` domain.
-`examples/launchd/` contains the template: the deployed `__MESS_DIR__` is
-`~/Library/Application Support/refAInery/mess` (expanded to an absolute path).
-Only the reader and probe are installed there. The job runs once on load and
-writes status codes to the private `probe-status.jsonl` in that directory.
+The SSH probe verified chat and history reads with `imsg` 0.17.0. That verifies
+only the account and launch context used for the test; rerun the probe as the
+actual MESS service user before enabling live ingestion. There is no persisted
+MESS service configuration yet; the SSH alias is supplied by the operator, not
+hardcoded or selected by chezmoi.
 
-The deployed job was exercised with `imsg` 0.17.0. Chat listing returned
-`authorization-required` / `access-denied`; history, live watch and all write
-actions remain unverified. No macOS security settings were changed. Rerun the
-installed probe from the Messages Mac with:
-
-```sh
-launchctl kickstart "gui/$(id -u)/com.refainery.mess-imessage-probe"
-```
+An earlier local `launchd` probe returned `access-denied` on the same Mac. Its
+example and installation (`~/Library/LaunchAgents/com.refainery.mess-imessage-probe.plist`)
+are prior evidence, not dependencies of the SSH path. No macOS security settings
+were changed.
 
 ### Fixture-backed cache and reconciliation
 
@@ -82,10 +79,10 @@ in the umbrella checkout. This is component-level evidence only:
 | RF-SYS-061 | Unicode text and image/sticker metadata without attachment bytes or paths | Full content model (including mixed inline ordering) and write support |
 | RF-SYS-064 | Fixture-backed history reconciliation, atomic event/checkpoint commits, generation and retained GUID guards | Live stream and reconnect orchestration, source-continuity proof, reactions, NOC sync |
 | RF-SYS-065 | Bounded SQLite cache with offline browse and search | Live population and on-demand older records or authorized attachment reads |
-| RF-SYS-066 | Synthetic fixture coverage; probe invoked `imsg` from the Mac's `launchd` job and reported denied access | Successful read from that service context; verify any future write capability separately |
+| RF-SYS-066 | Synthetic fixtures and successful chat/history probe via SSH directly to the Mac running `imsg`; earlier local `launchd` probe reported denial | Verify the deployed MESS service’s SSH context and any future write capability separately |
 | RF-SYS-070 | No client-facing interface or private data in probe output | NOC integration and PAT authorization tests before exposure |
 
-The adapter reads one operator-identified local Messages store per instance. The
+The adapter reads one operator-identified Messages store per instance. The
 `source` label isn't an Apple ID, source-continuity proof, or security boundary.
 Conversation objects are local to their reader, not public API inputs. Chat
 filtering uses the reported chat service; history is not evidence of the
@@ -94,8 +91,8 @@ not authorization tokens, and cannot be redeemed for bytes. The fixtures follow
 the [`imsg` CLI JSON contract](https://imsg.sh/json.html); they are not copies of
 live Messages records.
 
-Next: get a successful read from the authorized Mac service context before
-connecting the live stream. Keep any cache private until NOC's PAT-protected
-path exists. Reactions and sending need exact routing and durable outbound
-tracking (RF-SYS-062/063) before enabling live writes. LINE and the mail,
+Next: verify SSH reads from the deployed MESS service and connect the live
+stream. Keep any cache private until NOC's PAT-protected path exists. Reactions
+and sending need exact routing and durable outbound tracking (RF-SYS-062/063)
+before enabling live writes. LINE and the mail,
 contacts, and calendar adapters (RF-SYS-067–069) remain separate work.

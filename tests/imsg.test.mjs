@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createImsgReader, probeImsg } from '../source/imsg.mjs';
 
-async function fixture(t, mode = 'imsg') {
+async function fixture(t, mode = 'imsg', executable = 'imsg') {
   const directory = await mkdtemp(join(tmpdir(), 'mess-fixture-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const binary = join(directory, mode);
-  await copyFile(new URL('./fixtures/imsg', import.meta.url), binary);
+  await copyFile(new URL(`./fixtures/${executable}`, import.meta.url), binary);
   await chmod(binary, 0o700);
   return binary;
 }
@@ -84,4 +84,32 @@ test('probe distinguishes a missing binary from unsupported host', async t => {
   const binary = `${await fixture(t)}.missing`;
   assert.equal((await probeImsg({ platform: 'darwin', binary })).reason, 'binary-not-found');
   assert.equal((await probeImsg({ platform: 'linux', binary })).reason, 'requires-macos');
+});
+
+test('SSH runs only the bounded remote imsg read commands with shell-safe arguments', async t => {
+  const status = await probeImsg({
+    platform: 'linux', sshHost: 'fixture-mac', sshBinary: await fixture(t, 'ssh', 'ssh'),
+    binary: await fixture(t, "imsg's path $(exit 19)"),
+  });
+  assert.deepEqual(status, {
+    chats: 'available', history: 'available', watch: 'unverified', send: 'unverified', react: 'unverified',
+  });
+});
+
+test('SSH link failure is distinct from remote Messages permission denial', async t => {
+  const sshBinary = await fixture(t, 'ssh', 'ssh');
+  const binary = await fixture(t, 'denied');
+  const offline = await probeImsg({ platform: 'linux', sshHost: 'unavailable', sshBinary, binary });
+  assert.equal(offline.chats, 'unavailable');
+  assert.equal(offline.reason, 'ssh-unavailable');
+  assert.doesNotMatch(JSON.stringify(offline), /fixture-private|publickey/);
+  const denied = await probeImsg({ platform: 'linux', sshHost: 'fixture-mac', sshBinary, binary });
+  assert.equal(denied.chats, 'authorization-required');
+  assert.equal(denied.reason, 'access-denied');
+});
+
+test('SSH only accepts an operator-configured hostname or SSH config alias', async () => {
+  for (const sshHost of ['-oProxyCommand=foo', 'user@host', 'host name', 'host\n', '']) {
+    assert.throws(() => createImsgReader({ source: 'fixture', sshHost }), { code: 'invalid-configuration' });
+  }
 });

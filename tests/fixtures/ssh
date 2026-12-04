@@ -1,0 +1,13 @@
+#!/usr/bin/env node
+const argv = process.argv.slice(2);
+const command = argv.pop();
+const host = argv.pop();
+if (argv.join(' ') !== '-n -T -a -x -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes -o ConnectTimeout=5 --') process.exit(254);
+if (host === 'unavailable') {
+  console.error('fixture-private: Permission denied (publickey)');
+  process.exit(255);
+}
+if (host !== 'fixture-mac') process.exit(254);
+const { spawnSync } = await import('node:child_process');
+const result = spawnSync('/bin/sh', ['-c', command], { stdio: 'inherit' });
+process.exit(result.status ?? 254);

@@ -21,16 +21,29 @@ function invalidOutput() {
   throw new ImsgError('invalid-output');
 }
 
-async function readRows(binary, args, limit) {
+// OpenSSH hands the remote command to a shell, even with execFile locally.
+// Quote each remote argument, not just the executable path.
+const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+
+async function readRows({ binary, sshHost, sshBinary }, args, limit) {
+  const imsgArgs = [...args, '--limit', String(limit), '--json'];
+  const argv = sshHost ? [
+    '-n', '-T', '-a', '-x', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=5', '--', sshHost,
+    [binary, ...imsgArgs].map(shellQuote).join(' '),
+  ] : imsgArgs;
   let stdout;
   try {
-    ({ stdout } = await exec(binary, [...args, '--limit', String(limit), '--json'], {
-      encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024, killSignal: 'SIGKILL',
+    ({ stdout } = await exec(sshHost ? sshBinary : binary, argv, {
+      encoding: 'utf8', timeout: sshHost ? 12000 : 5000,
+      maxBuffer: 4 * 1024 * 1024, killSignal: 'SIGKILL',
     }));
   } catch (error) {
-    if (error.code === 'ENOENT') throw new ImsgError('binary-not-found');
+    if (error.code === 'ENOENT') throw new ImsgError(sshHost ? 'ssh-binary-not-found' : 'binary-not-found');
     if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new ImsgError('output-limit');
     if (error.killed) throw new ImsgError('read-timeout');
+    if (sshHost && error.code === 255) throw new ImsgError('ssh-unavailable');
+    if (sshHost && error.code === 127) throw new ImsgError('binary-not-found');
     if (/operation not permitted|permission denied|authorization denied/i.test(error.stderr ?? '')) {
       throw new ImsgError('access-denied');
     }
@@ -56,15 +69,18 @@ function checkLimit(limit) {
 
 // Internal only: source is an operator-chosen label for one local Messages store,
 // not an assertion that a particular Apple ID owns every record in it.
-export function createImsgReader({ source, binary = '/opt/homebrew/bin/imsg' }) {
-  if (!nonempty(source) || !string(binary) || !isAbsolute(binary) || binary.includes('\0')) {
+export function createImsgReader({ source, binary = '/opt/homebrew/bin/imsg', sshHost, sshBinary = '/usr/bin/ssh' }) {
+  const absolutePath = value => string(value) && isAbsolute(value) && !value.includes('\0');
+  if (!nonempty(source) || !absolutePath(binary) || (sshHost !== undefined &&
+      (!string(sshHost) || !/^[a-z0-9_][a-z0-9_.-]{0,252}$/i.test(sshHost) || !absolutePath(sshBinary)))) {
     throw new ImsgError('invalid-configuration');
   }
+  const connection = { binary, sshHost, sshBinary };
   const conversations = new WeakSet();
 
   async function listConversations({ limit = 20 } = {}) {
     checkLimit(limit);
-    const rows = await readRows(binary, ['chats'], limit);
+    const rows = await readRows(connection, ['chats'], limit);
     const result = [];
     for (const row of rows) {
       if (!positiveId(row.id) || !nonempty(row.service)) invalidOutput();
@@ -126,7 +142,7 @@ export function createImsgReader({ source, binary = '/opt/homebrew/bin/imsg' }) 
   async function readHistory(conversation, { limit = 20 } = {}) {
     checkLimit(limit);
     checkConversation(conversation);
-    const rows = await readRows(binary, ['history', '--chat-id', String(conversation.nativeId)], limit);
+    const rows = await readRows(connection, ['history', '--chat-id', String(conversation.nativeId)], limit);
     return rows.map(row => normalizeMessage(conversation, row));
   }
 
@@ -147,13 +163,15 @@ export function createImsgReader({ source, binary = '/opt/homebrew/bin/imsg' }) 
   return Object.freeze({ listConversations, readHistory, decodeWatchLine });
 }
 
-export async function probeImsg({ binary, platform = process.platform } = {}) {
+export async function probeImsg({ binary, sshHost, sshBinary, platform = process.platform } = {}) {
   const capabilities = { history: 'unverified', watch: 'unverified', send: 'unverified', react: 'unverified' };
-  if (platform !== 'darwin') return { ...capabilities, chats: 'unavailable', reason: 'requires-macos' };
+  if (sshHost === undefined && platform !== 'darwin') {
+    return { ...capabilities, chats: 'unavailable', reason: 'requires-macos' };
+  }
   const status = { ...capabilities, chats: 'unverified' };
   let operation = 'chats';
   try {
-    const reader = createImsgReader({ source: 'probe', binary });
+    const reader = createImsgReader({ source: 'probe', binary, sshHost, sshBinary });
     const [conversation] = await reader.listConversations();
     status.chats = 'available';
     if (!conversation) return { ...status, reason: 'no-imessage-chat-in-sample' };
