@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+const args = process.argv.slice(2).join(' ');
+const chat = { id: 7, guid: 'iMessage;-;fixture', identifier: 'friend@example.invalid', service: 'iMessage', account_id: 'fixture-account', name: 'Friend', participants: ['friend@example.invalid'] };
+const message = {
+  id: 19, guid: 'message-guid', chat_id: 7, chat_guid: chat.guid, chat_identifier: chat.identifier,
+  sender: 'friend@example.invalid', created_at: '2026-11-01T12:00:00Z', is_from_me: false,
+  text: '日本語 👩🏽‍💻\nHello', edited_at: '2026-11-01T13:00:00Z', reply_to_guid: 'older-message',
+  attachments: [
+    { mime_type: 'image/png', original_path: '/fixture-private/image.png', filename: '~/fixture-private/image.png' },
+    { mime_type: 'image/gif', is_sticker: true, missing: true, converted_path: '/fixture-private/sticker.gif' },
+  ],
+};
+const mode = process.argv[1].split('/').at(-1);
+if (mode === 'denied' || (mode === 'history-denied' && args.startsWith('history '))) {
+  console.error('Operation not permitted: /fixture-private/chat.db');
+  process.exit(1);
+}
+if (mode === 'db-unavailable') {
+  console.error('SQLite: unable to open database file: /fixture-private/chat.db');
+  process.exit(1);
+}
+if (mode === 'bad-json') {
+  console.log('not-json fixture-private');
+  process.exit(0);
+}
+if (mode === 'too-large') {
+  process.stdout.write('x'.repeat(5 * 1024 * 1024));
+} else if (args === 'chats --limit 20 --json') {
+  console.log(JSON.stringify({ ...chat, service: 'SMS', id: 8 }));
+  if (mode !== 'sms-only') console.log(JSON.stringify(chat));
+} else if (args === 'history --chat-id 7 --limit 1 --json') {
+  console.log(JSON.stringify(mode === 'mismatch' ? { ...message, chat_guid: 'different-chat' } : message));
+} else {
+  console.error('fixture: unexpected command');
+  process.exit(2);
+}
