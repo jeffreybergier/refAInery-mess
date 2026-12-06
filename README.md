@@ -94,5 +94,7 @@ live Messages records.
 Next: verify SSH reads from the deployed MESS service and connect the live
 stream. Keep any cache private until NOC's PAT-protected path exists. Reactions
 and sending need exact routing and durable outbound tracking (RF-SYS-062/063)
-before enabling live writes. LINE and the mail,
-contacts, and calendar adapters (RF-SYS-067–069) remain separate work.
+before enabling live writes. LINE and email (RF-SYS-067) remain future MESS
+work. Contact cards, calendars, and personal photo management belong to BUNK;
+see `refAInery-spec/requirements/bunk-system.sdoc`. Images attached to email
+or chat remain in MESS.
