@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openMatrixReader } from '../source/matrix.mjs';
+
+const source = (provider, bot) => ({ provider, account: 'primary', sender: `@${bot}:matrix.test`, protocol: provider });
+const state = (sender, protocol, title = 'Same title') => [
+  { type: 'm.room.name', state_key: '', content: { name: title } },
+  { type: 'm.bridge', sender, state_key: 'bridge', content: { protocol: { id: protocol }, channel: { id: 'overlap' } } },
+];
+const room = events => ({ state: { events } });
+const line = '!line:matrix.test', apple = '!apple:matrix.test', other = '!unknown:matrix.test';
+
+test('Matrix discovery, restart, attribution, leave and paginated read-only history', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-matrix-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const calls = [];
+  const options = { base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
+    sources: [source('line', 'linebot'), source('imessage', 'applebot')],
+    fetch: async (url, options) => {
+      calls.push(url);
+      assert.equal(options.headers.Authorization, 'Bearer fixture');
+      assert.equal(options.method, 'GET');
+      let result;
+      if (url.pathname.endsWith('/sync')) {
+        result = url.searchParams.has('since') ? { next_batch: 'next', rooms: { leave: { [apple]: {} },
+          join: { [line]: { timeline: { events: [{ type: 'm.room.name', state_key: '', content: { name: 'New name' } }] } } } } } :
+          { next_batch: 'first', rooms: { join: {
+            [line]: room(state('@linebot:matrix.test', 'line')), [apple]: room(state('@applebot:matrix.test', 'imessage')),
+            [other]: room(state('@untrusted:matrix.test', 'line')), '!bot:matrix.test': room([]),
+            '!ambiguous:matrix.test': room([...state('@linebot:matrix.test', 'line'),
+              { ...state('@applebot:matrix.test', 'imessage')[1], state_key: 'second' }]),
+          } } };
+      } else {
+        const msg = { type: 'm.room.message', event_id: '$same', sender: '@linebot:matrix.test', origin_server_ts: 42,
+          content: { body: '<img src=x>', formatted_body: '<img src=x>', msgtype: 'm.text' } };
+        result = { chunk: [msg, msg, { type: 'm.room.encrypted', event_id: '$encrypted', sender: '@a:matrix.test', origin_server_ts: 40 }], end: 'older' };
+      }
+      return Response.json(result);
+    } };
+  let reader = await openMatrixReader(options);
+  assert.throws(() => reader.list(), /unavailable/i);
+  await reader.sync();
+  const first = reader.list();
+  assert.deepEqual(first.conversations.map(x => [x.id, x.provider, x.account]), [[apple, 'imessage', 'primary'], [line, 'line', 'primary']]);
+  await assert.rejects(reader.history(other), { status: 404 });
+  const history = await reader.history(line);
+  assert.deepEqual(history.messages.map(message => [message.id, message.text]), [['$encrypted', '[Encrypted message]'], ['$same', '<img src=x>']]);
+  assert.equal(history.next, 'older');
+  assert.equal(history.coverage, 'partial');
+  await reader.history(line, 'older');
+  assert.equal(calls.at(-1).searchParams.get('from'), 'older');
+  reader = await openMatrixReader(options);
+  assert.equal(reader.list().conversations.length, 2);
+  await reader.sync();
+  assert.equal(calls.at(-1).searchParams.get('since'), 'first');
+  assert.deepEqual(reader.list().conversations.map(x => x.title), ['New name']);
+  await assert.rejects(reader.history(apple), { status: 404 });
+});
+
+test('incremental sync accepts omitted rooms and only joins invitations from configured bridges', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-invites-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let round = 0;
+  const joined = [];
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
+    sources: [{ ...source('line', 'linebot'), invitePrefix: '@line_' }], fetch: async (url, options) => {
+      if (options.method === 'POST') { joined.push(decodeURIComponent(url.pathname.split('/').at(-1))); return Response.json({ room_id: line }); }
+      if (++round > 1) return Response.json({ next_batch: 'empty-response' });
+      const invite = sender => ({ invite_state: { events: [{ type: 'm.room.member', sender,
+        state_key: '@reader:matrix.test', content: { membership: 'invite' } }] } });
+      return Response.json({ next_batch: 'first', rooms: { invite: {
+        [line]: invite('@line_ghost:matrix.test'), [apple]: invite('@line_ghost:untrusted.test'), [other]: invite('@untrusted:matrix.test'),
+      } } });
+    } });
+  await reader.sync();
+  assert.deepEqual(joined, [line]);
+  await reader.sync();
+  assert.equal(reader.list().stale, false);
+  assert.deepEqual(joined, [line]);
+});

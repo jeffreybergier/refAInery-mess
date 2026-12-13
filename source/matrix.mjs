@@ -1,0 +1,153 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
+
+const route = '/_matrix/client/v3';
+const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
+const roomId = /^![^\s/]{1,500}$/u;
+const cursorOK = value => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(value);
+const text = (value, length) => typeof value === 'string' ? value.slice(0, length) : '';
+const problem = (status, message) => Object.assign(new Error(message), { status });
+const values = object => Object.values(object ?? {});
+
+export async function openMatrixReader({ base, token, sources, stateFile, fetch: request = globalThis.fetch }) {
+  const origin = new URL(base);
+  if (origin.origin !== base || origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1') {
+    throw new Error('Expected a private IPv4 loopback Matrix origin.');
+  }
+  if (typeof token !== 'string' || !token || /\s/u.test(token) || !Array.isArray(sources) || !sources.length ||
+      sources.some(source => !source || !['provider', 'account', 'sender', 'protocol'].every(key =>
+        typeof source[key] === 'string' && source[key].length > 0 && source[key].length <= 256) ||
+        (source.invitePrefix !== undefined && !/^@[a-z0-9_=-]{4,64}$/u.test(source.invitePrefix))) ||
+      new Set(sources.map(({ sender, protocol }) => JSON.stringify([sender, protocol]))).size !== sources.length) {
+    throw new Error('Invalid Matrix reader configuration.');
+  }
+  const scope = createHash('sha256').update(JSON.stringify([base, token, sources])).digest('hex');
+  const empty = () => ({ scope, since: null, rooms: {}, invites: {}, updatedAt: null });
+  let snapshot = empty(), available = false;
+  try {
+    const saved = JSON.parse(await readFile(stateFile, 'utf8'));
+    if (saved.scope === scope && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+
+  async function query(path, params, { timeout = 4000, method = 'GET' } = {}) {
+    const url = new URL(route + path, origin);
+    url.search = new URLSearchParams(params);
+    try {
+      const response = await request(url, { method, headers: { Authorization: `Bearer ${token}`,
+        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+        ...(method === 'POST' ? { body: '{}' } : {}), redirect: 'error', signal: AbortSignal.timeout(timeout) });
+      if (!response.ok) throw problem(response.status === 404 ? 404 : 503, 'Matrix request unavailable.');
+      return await response.json();
+    } catch (error) {
+      if (error.status) throw error;
+      throw problem(503, 'Matrix request unavailable.');
+    }
+  }
+
+  function view(id, room) {
+    const bindings = values(room.bindings);
+    if (bindings.length !== 1) return null;
+    const binding = bindings[0];
+    const source = sources[binding.source];
+    if (!source) return null;
+    return { id, provider: source.provider, account: source.account,
+      title: room.title || binding.title || 'Unnamed conversation', kind: binding.kind || 'conversation' };
+  }
+
+  const filter = JSON.stringify({ presence: { types: [] }, account_data: { types: [] }, room: {
+    account_data: { types: [] }, ephemeral: { types: [] }, state: { types: stateTypes },
+    timeline: { types: stateTypes, limit: 30 },
+  } });
+  async function update() {
+    try {
+      const reply = await query('/sync', { filter, timeout: '0', ...(snapshot.since ? { since: snapshot.since } : {}) }, { timeout: 20000 });
+      if (!cursorOK(reply?.next_batch) || (reply.rooms !== undefined && (!reply.rooms || typeof reply.rooms !== 'object'))) throw problem(503, 'Invalid Matrix sync.');
+      const rooms = structuredClone(snapshot.rooms);
+      const invites = { ...snapshot.invites };
+      for (const id of Object.keys(reply.rooms?.leave ?? {})) { delete rooms[id]; delete invites[id]; }
+      for (const [id, invited] of Object.entries(reply.rooms?.invite ?? {})) {
+        if (!roomId.test(id)) continue;
+        delete invites[id];
+        const event = invited.invite_state?.events?.find(event => event.type === 'm.room.member' && event.content?.membership === 'invite');
+        if (typeof event?.sender === 'string' && sources.some(source => event.sender === source.sender ||
+            (source.invitePrefix && event.sender.startsWith(source.invitePrefix) &&
+              event.sender.slice(event.sender.indexOf(':')) === source.sender.slice(source.sender.indexOf(':'))))) invites[id] = true;
+      }
+      for (const [id, joined] of Object.entries(reply.rooms?.join ?? {})) {
+        if (!roomId.test(id)) continue;
+        delete invites[id];
+        const room = rooms[id] ?? { bindings: {} };
+        for (const event of [...(joined.state?.events ?? []), ...(joined.timeline?.events ?? [])]) {
+          const content = event.content ?? {};
+          if (event.type === 'm.room.name' && event.state_key === '') room.title = text(content.name, 200);
+          if (event.type === 'm.bridge' && typeof event.state_key === 'string') {
+            const key = `state:${event.state_key}`;
+            const index = sources.findIndex(source => source.sender === event.sender && source.protocol === content.protocol?.id);
+            delete room.bindings[key];
+            if (index !== -1 && text(content.channel?.id, 500)) {
+              room.bindings[key] = { source: index, title: text(content.channel.displayname, 200),
+                kind: ['direct', 'group'].includes(content.channel.type) ? content.channel.type : '' };
+            }
+          }
+        }
+        rooms[id] = room;
+      }
+      const next = { scope, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
+      const temp = `${stateFile}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: 'wx', flush: true });
+        await rename(temp, stateFile);
+      } finally { await rm(temp, { force: true }); }
+      snapshot = next;
+      available = true;
+      await Promise.all(Object.keys(invites).slice(0, 8).map(async id => {
+        try {
+          // Membership only: this does not send messages or delivery/read receipts.
+          await query(`/join/${encodeURIComponent(id)}`, {}, { method: 'POST' });
+          delete invites[id];
+        } catch (error) { if (error.status === 404) delete invites[id]; }
+      }));
+    } catch (error) {
+      available = false;
+      throw error;
+    }
+  }
+  let syncing;
+  return {
+    sync() { return syncing ??= update().finally(() => { syncing = undefined; }); },
+    list(after) {
+      if (after !== undefined && !roomId.test(after)) throw problem(400, 'Invalid conversation cursor.');
+      if (!snapshot.updatedAt) throw problem(503, 'Matrix conversations unavailable.');
+      const page = Object.keys(snapshot.rooms).sort().filter(id => !after || id > after)
+        .map(id => view(id, snapshot.rooms[id])).filter(Boolean).slice(0, 101);
+      const conversations = page.slice(0, 100);
+      return { conversations, next: page.length > 100 ? conversations.at(-1).id : null, stale: !available, updatedAt: snapshot.updatedAt };
+    },
+    async history(id, from) {
+      if (typeof id !== 'string' || !roomId.test(id) || (from !== undefined && !cursorOK(from))) throw problem(400, 'Invalid history request.');
+      if (!snapshot.updatedAt) throw problem(503, 'Matrix conversations unavailable.');
+      const room = snapshot.rooms[id];
+      if (!room || !view(id, room)) throw problem(404, 'Conversation not found.');
+      const reply = await query(`/rooms/${encodeURIComponent(id)}/messages`, { dir: 'b', limit: '30',
+        filter: JSON.stringify({ lazy_load_members: true, types: ['m.room.message', 'm.room.encrypted', 'm.sticker'] }), ...(from ? { from } : {}) });
+      if (!Array.isArray(reply.chunk)) throw problem(503, 'Invalid Matrix history.');
+      const members = new Map((reply.state ?? []).filter(event => event.type === 'm.room.member')
+        .map(event => [event.state_key, text(event.content?.displayname, 200)]));
+      const messages = new Map();
+      for (const event of reply.chunk.slice(0, 30)) {
+        const key = text(event.event_id, 500);
+        if (!key || messages.has(key) || !Number.isFinite(event.origin_server_ts) || event.content?.['m.relates_to']?.rel_type === 'm.replace') continue;
+        const content = event.content ?? {};
+        let body;
+        if (event.type === 'm.room.encrypted') body = '[Encrypted message]';
+        if (event.type === 'm.sticker') body = '[Sticker]';
+        if (event.type === 'm.room.message') body = ['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) ?
+          text(content.body, 3000) : `[${({ 'm.image': 'Image', 'm.file': 'File', 'm.video': 'Video', 'm.audio': 'Audio' })[content.msgtype] || 'Unavailable message'}]`;
+        if (body !== undefined) messages.set(key, { id: key, sender: members.get(event.sender) || text(event.sender, 200) || 'Unknown sender',
+          timestamp: event.origin_server_ts, text: body });
+      }
+      return { messages: [...messages.values()].reverse(), next: cursorOK(reply.end) && reply.end !== from ? reply.end : null,
+        coverage: 'partial' };
+    },
+  };
+}

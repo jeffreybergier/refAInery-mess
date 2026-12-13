@@ -3,17 +3,44 @@
 Private messaging and PIM module for refAInery. The first slice is an internal,
 read-only iMessage adapter. MESS can run off-Mac and invoke `imsg` via SSH on
 the Mac that owns the Messages store. It doesn't open the Messages database
-itself or require myMessages or a custom Mac service. There is no listener or
-NOC endpoint. The bounded local cache and event reconciliation are exercised
-with fixtures only; the probe does not start a watcher or open a cache.
+itself or require myMessages or a custom Mac service. That probe has no listener
+or NOC endpoint and does not start a watcher or open a cache. Separately, the
+read-only Matrix service connects to NOC's internal module hub.
 
 ## Run
 
-Use Node.js 22.19 or newer. No npm dependencies are required.
+Use Node.js 22.19 or newer.
 
 ```sh
+npm ci
 npm test
 ```
+
+### Matrix reader
+
+Run `node source/main.mjs` to connect MESS to NOC's private, authenticated module
+hub. The hub requires a distinct `mess` module key; no inter-module route grants
+are needed for NOC to read MESS. The default port is `8001`, overrideable with
+`REFAINERY_NOC_MODULE_PORT`.
+
+Under `${XDG_CONFIG_HOME:-$HOME/.config}/refainery/mess`, create a mode-0700
+configuration directory with three mode-0600 files: `module.key` (the hub key),
+`matrix.token` (the non-admin Matrix client token), and `matrix.json`:
+
+```json
+{"base":"http://127.0.0.1:18008","sources":[{"provider":"example","account":"primary","sender":"@examplebot:matrix.internal","protocol":"example"}]}
+```
+
+`sender` and `protocol` identify a trusted source's `m.bridge` events; do not
+infer these from room names. A source may also set `invitePrefix` if its
+homeserver registration authoritatively reserves that user-ID prefix for the
+bridge. MESS accepts room invitations from those configured bridge identities;
+it does not send chat messages or read receipts. Limit the reader to the intended
+homeserver/account. The service stores the room index and sync cursor atomically
+under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
+bounded pages as requested, not copied to a local archive. The home/bridge
+retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
+`REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
 
 From the MESS host, set `MESS_IMSG_SSH_HOST` to a trusted hostname or alias
 from that host's SSH configuration. For example:

@@ -1,0 +1,94 @@
+import { constants } from 'node:fs';
+import { mkdir, open, lstat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import WebSocket from 'ws';
+import { openMatrixReader } from './matrix.mjs';
+
+const env = process.env;
+const config = env.REFAINERY_MESS_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'refainery', 'mess');
+const state = env.REFAINERY_MESS_STATE_DIR || join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'refainery', 'mess');
+const port = Number(env.REFAINERY_NOC_MODULE_PORT ?? 8001);
+const uid = process.getuid();
+let stopping = false, socket;
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+  stopping = true;
+  socket?.terminate();
+});
+
+async function secret(path) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.uid !== uid || (info.mode & 0o077) || info.size > 64 * 1024) throw new Error('Unsafe MESS configuration.');
+    return (await handle.readFile('utf8')).trim();
+  } finally { await handle.close(); }
+}
+
+async function privateDirectory(path, create = false) {
+  if (create) await mkdir(path, { recursive: true, mode: 0o700 });
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077)) throw new Error('Unsafe MESS directory.');
+}
+
+function serve(reader, key) {
+  return new Promise(resolve => {
+    const peer = socket = new WebSocket(`ws://127.0.0.1:${port}/modules/mess`, 'refainery.module.v2', {
+      headers: { Authorization: `Bearer ${key}` }, maxPayload: 16 * 1024, handshakeTimeout: 3000,
+    });
+    let registered = false, inFlight = 0;
+    const send = (id, data) => {
+      if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ jsonrpc: '2.0', id, ...data }), error => { if (error) peer.terminate(); });
+    };
+    const failure = status => ({ error: { code: -32000, message: 'MESS request unavailable.', data: { status } } });
+    peer.on('open', () => peer.send(JSON.stringify({ jsonrpc: '2.0', id: 'register', method: 'noc.register' })));
+    peer.on('error', () => peer.terminate());
+    peer.on('close', resolve);
+    peer.on('message', async (raw, binary) => {
+      let message;
+      try { if (!binary) message = JSON.parse(raw.toString()); } catch { /* Close on protocol error. */ }
+      if (message?.jsonrpc !== '2.0' || typeof message.id !== 'string') return peer.terminate();
+      if (!registered) {
+        if (message.id !== 'register' || message.result?.registered !== true) return peer.terminate();
+        registered = true;
+        return;
+      }
+      if (inFlight >= 8) return send(message.id, failure(503));
+      inFlight++;
+      try {
+        const p = message.params ?? {};
+        if (message.method === 'mess.conversations') send(message.id, { result: reader.list(p.after) });
+        else if (message.method === 'mess.history') send(message.id, { result: await reader.history(p.id, p.from) });
+        else send(message.id, failure(404));
+      } catch (error) { send(message.id, failure(error.status ?? 503)); }
+      finally { inFlight--; }
+    });
+  });
+}
+
+try {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid NOC module port.');
+  await privateDirectory(config);
+  await privateDirectory(state, true);
+  const key = await secret(join(config, 'module.key'));
+  if (!/^[a-f0-9]{64}$/u.test(key)) throw new Error('Invalid module credential.');
+  const reader = await openMatrixReader({ ...JSON.parse(await secret(join(config, 'matrix.json'))),
+    token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json') });
+  await Promise.all([(async () => {
+    while (!stopping) {
+      await serve(reader, key);
+      if (!stopping) await delay(1000);
+    }
+  })(), (async () => {
+    let failed = false;
+    while (!stopping) {
+      try { await reader.sync(); failed = false; }
+      catch { if (!failed) console.error('MESS Matrix sync is unavailable; retrying.'); failed = true; }
+      if (!stopping) await delay(3000);
+    }
+  })()]);
+} catch {
+  console.error('MESS could not start. Check private configuration and state paths.');
+  process.exitCode = 1;
+}
