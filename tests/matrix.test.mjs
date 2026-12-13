@@ -30,6 +30,8 @@ test('Matrix discovery, restart, attribution, leave and paginated read-only hist
           { next_batch: 'first', rooms: { join: {
             [line]: room(state('@linebot:matrix.test', 'line')), [apple]: room(state('@applebot:matrix.test', 'imessage')),
             [other]: room(state('@untrusted:matrix.test', 'line')), '!bot:matrix.test': room([]),
+            '!space:matrix.test': room([...state('@linebot:matrix.test', 'line'),
+              { type: 'm.room.create', state_key: '', content: { type: 'm.space' } }]),
             '!ambiguous:matrix.test': room([...state('@linebot:matrix.test', 'line'),
               { ...state('@applebot:matrix.test', 'imessage')[1], state_key: 'second' }]),
           } } };

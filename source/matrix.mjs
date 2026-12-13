@@ -21,7 +21,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
       new Set(sources.map(({ sender, protocol }) => JSON.stringify([sender, protocol]))).size !== sources.length) {
     throw new Error('Invalid Matrix reader configuration.');
   }
-  const scope = createHash('sha256').update(JSON.stringify([base, token, sources])).digest('hex');
+  const scope = createHash('sha256').update(JSON.stringify([1, base, token, sources])).digest('hex');
   const empty = () => ({ scope, since: null, rooms: {}, invites: {}, updatedAt: null });
   let snapshot = empty(), available = false;
   try {
@@ -45,6 +45,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
   }
 
   function view(id, room) {
+    if (room.space) return null;
     const bindings = values(room.bindings);
     if (bindings.length !== 1) return null;
     const binding = bindings[0];
@@ -80,6 +81,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
         for (const event of [...(joined.state?.events ?? []), ...(joined.timeline?.events ?? [])]) {
           const content = event.content ?? {};
           if (event.type === 'm.room.name' && event.state_key === '') room.title = text(content.name, 200);
+          if (event.type === 'm.room.create' && event.state_key === '') room.space = content.type === 'm.space';
           if (event.type === 'm.bridge' && typeof event.state_key === 'string') {
             const key = `state:${event.state_key}`;
             const index = sources.findIndex(source => source.sender === event.sender && source.protocol === content.protocol?.id);
