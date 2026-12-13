@@ -1,15 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { openOutbox } from './outbox.mjs';
 
 const route = '/_matrix/client/v3';
-const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
+const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption', 'm.room.power_levels'];
 const roomId = /^![^\s/]{1,500}$/u;
 const cursorOK = value => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(value);
 const text = (value, length) => typeof value === 'string' ? value.slice(0, length) : '';
 const problem = (status, message) => Object.assign(new Error(message), { status });
 const values = object => Object.values(object ?? {});
 
-export async function openMatrixReader({ base, token, sources, stateFile, fetch: request = globalThis.fetch }) {
+export async function openMatrixReader({ base, token, sources, stateFile, outboxFile, sendUser, fetch: request = globalThis.fetch }) {
   const origin = new URL(base);
   if (origin.origin !== base || origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1') {
     throw new Error('Expected a private IPv4 loopback Matrix origin.');
@@ -17,11 +18,12 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
   if (typeof token !== 'string' || !token || /\s/u.test(token) || !Array.isArray(sources) || !sources.length ||
       sources.some(source => !source || !['provider', 'account', 'sender', 'protocol'].every(key =>
         typeof source[key] === 'string' && source[key].length > 0 && source[key].length <= 256) ||
-        (source.invitePrefix !== undefined && !/^@[a-z0-9_=-]{4,64}$/u.test(source.invitePrefix))) ||
+        (source.invitePrefix !== undefined && !/^@[a-z0-9_=-]{4,64}$/u.test(source.invitePrefix)) ||
+        (source.sendText !== undefined && typeof source.sendText !== 'boolean')) ||
       new Set(sources.map(({ sender, protocol }) => JSON.stringify([sender, protocol]))).size !== sources.length) {
     throw new Error('Invalid Matrix reader configuration.');
   }
-  const scope = createHash('sha256').update(JSON.stringify([1, base, token, sources])).digest('hex');
+  const scope = createHash('sha256').update(JSON.stringify([2, base, token, sources, sendUser])).digest('hex');
   const empty = () => ({ scope, since: null, rooms: {}, invites: {}, updatedAt: null });
   let snapshot = empty(), available = false;
   try {
@@ -29,19 +31,34 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
     if (saved.scope === scope && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
-  async function query(path, params, { timeout = 4000, method = 'GET' } = {}) {
+  async function query(path, params, { timeout = 4000, method = 'GET', body } = {}) {
     const url = new URL(route + path, origin);
     url.search = new URLSearchParams(params);
     try {
       const response = await request(url, { method, headers: { Authorization: `Bearer ${token}`,
-        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
-        ...(method === 'POST' ? { body: '{}' } : {}), redirect: 'error', signal: AbortSignal.timeout(timeout) });
-      if (!response.ok) throw problem(response.status === 404 ? 404 : 503, 'Matrix request unavailable.');
+        ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}) },
+        ...(method !== 'GET' ? { body: JSON.stringify(body ?? {}) } : {}), redirect: 'error', signal: AbortSignal.timeout(timeout) });
+      if (!response.ok) {
+        const error = problem(response.status === 404 ? 404 : 503, 'Matrix request unavailable.');
+        error.definitelyRejected = [400, 401, 403, 404, 413, 429].includes(response.status);
+        throw error;
+      }
       return await response.json();
     } catch (error) {
       if (error.status) throw error;
       throw problem(503, 'Matrix request unavailable.');
     }
+  }
+
+  function sourceFor(room) {
+    if (!room || room.space) return null;
+    const bindings = values(room.bindings);
+    return bindings.length === 1 ? sources[bindings[0].source] ?? null : null;
+  }
+
+  function canSend(room, source) {
+    return !!outbox && source?.sendText === true && available && Date.now() - snapshot.updatedAt < 30_000 &&
+      !room.encrypted && (room.sendAllowed ?? true);
   }
 
   function view(id, room) {
@@ -51,13 +68,33 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
     const binding = bindings[0];
     const source = sources[binding.source];
     if (!source) return null;
-    return { id, provider: source.provider, account: source.account,
+    return { id, provider: source.provider, account: source.account, sendText: canSend(room, source),
       title: room.title || binding.title || 'Unnamed conversation', kind: binding.kind || 'conversation' };
   }
 
+  let outbox;
+  if (sendUser !== undefined) {
+    if (typeof sendUser !== 'string' || !/^@[^\s:]+:[^\s]+$/u.test(sendUser) || !outboxFile ||
+        (await query('/account/whoami')).user_id !== sendUser) throw new Error('Matrix send identity is unverified.');
+    const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
+    outbox = openOutbox(outboxFile, {
+      session, user: sendUser,
+      getTarget(id) {
+        const room = snapshot.rooms[id], source = sourceFor(room);
+        return canSend(room, source) ? { id, provider: source.provider, account: source.account, sender: source.sender } : null;
+      },
+      async dispatch(target, text, operationId) {
+        const event = await query(`/rooms/${encodeURIComponent(target.id)}/send/m.room.message/${operationId}`, {},
+          { method: 'PUT', body: { msgtype: 'm.text', body: text } });
+        return event?.event_id;
+      },
+    });
+  }
+
+  const timelineTypes = outbox ? [...stateTypes, 'm.room.message', 'com.beeper.message_send_status'] : stateTypes;
   const filter = JSON.stringify({ presence: { types: [] }, account_data: { types: [] }, room: {
     account_data: { types: [] }, ephemeral: { types: [] }, state: { types: stateTypes },
-    timeline: { types: stateTypes, limit: 30 },
+    timeline: { types: timelineTypes, limit: 30 },
   } });
   async function update() {
     try {
@@ -82,6 +119,12 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
           const content = event.content ?? {};
           if (event.type === 'm.room.name' && event.state_key === '') room.title = text(content.name, 200);
           if (event.type === 'm.room.create' && event.state_key === '') room.space = content.type === 'm.space';
+          if (event.type === 'm.room.encryption' && event.state_key === '') room.encrypted = true;
+          if (event.type === 'm.room.power_levels' && event.state_key === '') {
+            const actual = content.users?.[sendUser] ?? content.users_default ?? 0;
+            const required = content.events?.['m.room.message'] ?? content.events_default ?? 0;
+            room.sendAllowed = Number.isFinite(actual) && Number.isFinite(required) && actual >= required;
+          }
           if (event.type === 'm.bridge' && typeof event.state_key === 'string') {
             const key = `state:${event.state_key}`;
             const index = sources.findIndex(source => source.sender === event.sender && source.protocol === content.protocol?.id);
@@ -93,6 +136,9 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
           }
         }
         rooms[id] = room;
+        const source = sourceFor(room);
+        if (outbox && source) outbox.observe({ id, provider: source.provider, account: source.account, sender: source.sender },
+          joined.timeline?.events ?? []);
       }
       const next = { scope, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;
@@ -116,6 +162,15 @@ export async function openMatrixReader({ base, token, sources, stateFile, fetch:
   }
   let syncing;
   return {
+    close() { outbox?.close(); },
+    async send(params) {
+      if (!outbox) throw problem(403, 'Sending is disabled.');
+      return outbox.send(params);
+    },
+    sendStatus(operationId) {
+      if (!outbox) throw problem(403, 'Sending is disabled.');
+      return outbox.status(operationId);
+    },
     sync() { return syncing ??= update().finally(() => { syncing = undefined; }); },
     list(after) {
       if (after !== undefined && !roomId.test(after)) throw problem(400, 'Invalid conversation cursor.');

@@ -42,6 +42,24 @@ bounded pages as requested, not copied to a local archive. The home/bridge
 retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
 `REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
 
+### Text sending (opt-in)
+
+After verifying a source, set `sendUser` in `matrix.json` to the exact Matrix
+user associated with `matrix.token`, and add `"sendText": true` only to the
+verified source. MESS checks the token identity, current room attribution and
+known Matrix send permissions. Encrypted Matrix rooms remain read-only. Without
+these opt-ins nothing is sent. The NOC composer preserves Unicode plain text
+up to 3,000 UTF-8 bytes and sends only after an explicit action.
+
+The private `matrix-outbox.sqlite` records intent before sending. Operation IDs
+have a seven-day lifetime; expired IDs are rejected and expired rows are pruned
+on new sends. An ambiguous dispatch is not automatically retried. Matrix event
+creation and a reliably correlated bridge acknowledgement are separate statuses;
+when supported, configure the bridge to emit message status events. Neither is a
+claim that the recipient read the message. For isolated end-to-end verification,
+run `node --test scripts/test-mess-send.mjs` from the umbrella checkout after
+bootstrapping the submodules. The fixture contacts no live provider.
+
 From the MESS host, set `MESS_IMSG_SSH_HOST` to a trusted hostname or alias
 from that host's SSH configuration. For example:
 

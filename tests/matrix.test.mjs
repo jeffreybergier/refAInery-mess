@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -82,4 +83,36 @@ test('incremental sync accepts omitted rooms and only joins invitations from con
   await reader.sync();
   assert.equal(reader.list().stale, false);
   assert.deepEqual(joined, [line]);
+});
+
+test('sending uses exact verified Matrix identity and room; encryption and room power disable it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-text-send-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const writes = [];
+  const user = '@reader:matrix.test';
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', sendUser: user,
+    stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'send.db'),
+    sources: [{ ...source('line', 'linebot'), sendText: true }], fetch: async (url, options) => {
+      if (url.pathname.endsWith('/account/whoami')) return Response.json({ user_id: user });
+      if (options.method === 'PUT') {
+        writes.push([url.pathname, JSON.parse(options.body)]);
+        return Response.json({ event_id: '$sent' });
+      }
+      return Response.json({ next_batch: 'first', rooms: { join: {
+        [line]: room(state('@linebot:matrix.test', 'line')),
+        [apple]: room([...state('@linebot:matrix.test', 'line'), { type: 'm.room.encryption', state_key: '', content: {} }]),
+        [other]: room([...state('@linebot:matrix.test', 'line'), { type: 'm.room.power_levels', state_key: '', content: { events_default: 50 } }]),
+      } } });
+    } });
+  t.after(() => reader.close());
+  await reader.sync();
+  assert.equal(reader.list().conversations.find(row => row.id === line).sendText, true);
+  const id = () => `${Date.now()}-${randomUUID()}`;
+  const operationId = id(), text = 'line one\n二行目 👍';
+  const intent = { text, provider: 'line', account: 'primary' };
+  const result = await reader.send({ ...intent, operationId, id: line });
+  assert.equal(result.status, 'matrix-accepted');
+  await assert.rejects(reader.send({ ...intent, operationId: id(), id: apple }), { status: 403 });
+  await assert.rejects(reader.send({ ...intent, operationId: id(), id: other }), { status: 403 });
+  assert.deepEqual(writes, [[`/_matrix/client/v3/rooms/${encodeURIComponent(line)}/send/m.room.message/${operationId}`, { msgtype: 'm.text', body: text }]]);
 });

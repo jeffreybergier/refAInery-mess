@@ -60,6 +60,8 @@ function serve(reader, key) {
         const p = message.params ?? {};
         if (message.method === 'mess.conversations') send(message.id, { result: reader.list(p.after) });
         else if (message.method === 'mess.history') send(message.id, { result: await reader.history(p.id, p.from) });
+        else if (message.method === 'mess.send') send(message.id, { result: await reader.send(p) });
+        else if (message.method === 'mess.sendStatus') send(message.id, { result: reader.sendStatus(p.operationId) });
         else send(message.id, failure(404));
       } catch (error) { send(message.id, failure(error.status ?? 503)); }
       finally { inFlight--; }
@@ -74,7 +76,8 @@ try {
   const key = await secret(join(config, 'module.key'));
   if (!/^[a-f0-9]{64}$/u.test(key)) throw new Error('Invalid module credential.');
   const reader = await openMatrixReader({ ...JSON.parse(await secret(join(config, 'matrix.json'))),
-    token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json') });
+    token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json'),
+    outboxFile: join(state, 'matrix-outbox.sqlite') });
   await Promise.all([(async () => {
     while (!stopping) {
       await serve(reader, key);
@@ -88,6 +91,7 @@ try {
       if (!stopping) await delay(3000);
     }
   })()]);
+  reader.close();
 } catch {
   console.error('MESS could not start. Check private configuration and state paths.');
   process.exitCode = 1;
