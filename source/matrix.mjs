@@ -91,7 +91,8 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
     });
   }
 
-  const timelineTypes = outbox ? [...stateTypes, 'm.room.message', 'com.beeper.message_send_status'] : stateTypes;
+  const messageTypes = ['m.room.message', 'm.room.encrypted', 'm.sticker'];
+  const timelineTypes = [...stateTypes, ...messageTypes, ...(outbox ? ['com.beeper.message_send_status'] : [])];
   const filter = JSON.stringify({ presence: { types: [] }, account_data: { types: [] }, room: {
     account_data: { types: [] }, ephemeral: { types: [] }, state: { types: stateTypes },
     timeline: { types: timelineTypes, limit: 30 },
@@ -102,7 +103,12 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
       if (!cursorOK(reply?.next_batch) || (reply.rooms !== undefined && (!reply.rooms || typeof reply.rooms !== 'object'))) throw problem(503, 'Invalid Matrix sync.');
       const rooms = structuredClone(snapshot.rooms);
       const invites = { ...snapshot.invites };
-      for (const id of Object.keys(reply.rooms?.leave ?? {})) { delete rooms[id]; delete invites[id]; }
+      let reset = !available;
+      const changed = new Set();
+      for (const id of Object.keys(reply.rooms?.leave ?? {})) {
+        if (sourceFor(rooms[id])) reset = true;
+        delete rooms[id]; delete invites[id];
+      }
       for (const [id, invited] of Object.entries(reply.rooms?.invite ?? {})) {
         if (!roomId.test(id)) continue;
         delete invites[id];
@@ -137,6 +143,9 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
         }
         rooms[id] = room;
         const source = sourceFor(room);
+        const before = sourceFor(snapshot.rooms[id]);
+        if ((before || source) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
+        if (source && (joined.timeline?.limited || joined.timeline?.events?.some(event => messageTypes.includes(event.type)))) changed.add(id);
         if (outbox && source) outbox.observe({ id, provider: source.provider, account: source.account, sender: source.sender },
           joined.timeline?.events ?? []);
       }
@@ -155,6 +164,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
           delete invites[id];
         } catch (error) { if (error.status === 404) delete invites[id]; }
       }));
+      return reset || changed.size > 1 ? {} : changed.size === 1 ? { id: changed.values().next().value } : null;
     } catch (error) {
       available = false;
       throw error;
@@ -186,7 +196,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
       const room = snapshot.rooms[id];
       if (!room || !view(id, room)) throw problem(404, 'Conversation not found.');
       const reply = await query(`/rooms/${encodeURIComponent(id)}/messages`, { dir: 'b', limit: '30',
-        filter: JSON.stringify({ lazy_load_members: true, types: ['m.room.message', 'm.room.encrypted', 'm.sticker'] }), ...(from ? { from } : {}) });
+        filter: JSON.stringify({ lazy_load_members: true, types: messageTypes }), ...(from ? { from } : {}) });
       if (!Array.isArray(reply.chunk)) throw problem(503, 'Invalid Matrix history.');
       const members = new Map((reply.state ?? []).filter(event => event.type === 'm.room.member')
         .map(event => [event.state_key, text(event.content?.displayname, 200)]));

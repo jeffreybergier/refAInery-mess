@@ -32,6 +32,7 @@ async function privateDirectory(path, create = false) {
   if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077)) throw new Error('Unsafe MESS directory.');
 }
 
+let publishChange;
 function serve(reader, key) {
   return new Promise(resolve => {
     const peer = socket = new WebSocket(`ws://127.0.0.1:${port}/modules/mess`, 'refainery.module.v2', {
@@ -44,7 +45,7 @@ function serve(reader, key) {
     const failure = status => ({ error: { code: -32000, message: 'MESS request unavailable.', data: { status } } });
     peer.on('open', () => peer.send(JSON.stringify({ jsonrpc: '2.0', id: 'register', method: 'noc.register' })));
     peer.on('error', () => peer.terminate());
-    peer.on('close', resolve);
+    peer.on('close', () => { publishChange = undefined; resolve(); });
     peer.on('message', async (raw, binary) => {
       let message;
       try { if (!binary) message = JSON.parse(raw.toString()); } catch { /* Close on protocol error. */ }
@@ -52,6 +53,10 @@ function serve(reader, key) {
       if (!registered) {
         if (message.id !== 'register' || message.result?.registered !== true) return peer.terminate();
         registered = true;
+        publishChange = params => {
+          if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ jsonrpc: '2.0', method: 'mess.changed', params }),
+            error => { if (error) peer.terminate(); });
+        };
         return;
       }
       if (inFlight >= 8) return send(message.id, failure(503));
@@ -86,8 +91,14 @@ try {
   })(), (async () => {
     let failed = false;
     while (!stopping) {
-      try { await reader.sync(); failed = false; }
-      catch { if (!failed) console.error('MESS Matrix sync is unavailable; retrying.'); failed = true; }
+      try {
+        const change = await reader.sync();
+        if (change) publishChange?.(change);
+        failed = false;
+      } catch {
+        if (!failed) { console.error('MESS Matrix sync is unavailable; retrying.'); publishChange?.({}); }
+        failed = true;
+      }
       if (!stopping) await delay(3000);
     }
   })()]);

@@ -14,6 +14,25 @@ const state = (sender, protocol, title = 'Same title') => [
 const room = events => ({ state: { events } });
 const line = '!line:matrix.test', apple = '!apple:matrix.test', other = '!unknown:matrix.test';
 
+test('read-only sync invalidates only visible rooms and does not expose event data', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-live-sync-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let n = 0;
+  const timeline = { timeline: { events: [{ type: 'm.room.message', content: { body: 'private' } }] } };
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
+    sources: [source('line', 'linebot')], fetch: async url => {
+      assert.ok(JSON.parse(url.searchParams.get('filter')).room.timeline.types.includes('m.room.message'));
+      const join = [{ [line]: room(state('@linebot:matrix.test', 'line')), [other]: room([]) },
+        { [other]: timeline }, { [line]: timeline }, {}][n++];
+      return Response.json({ next_batch: `batch-${n}`, rooms: { join } });
+    } });
+  assert.deepEqual(await reader.sync(), {});
+  assert.equal(reader.list().conversations[0].sendText, false);
+  assert.equal(await reader.sync(), null);
+  assert.deepEqual(await reader.sync(), { id: line });
+  assert.equal(await reader.sync(), null);
+});
+
 test('Matrix discovery, restart, attribution, leave and paginated read-only history', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-matrix-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
