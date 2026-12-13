@@ -65,6 +65,9 @@ function serve(reader, key) {
         const p = message.params ?? {};
         if (message.method === 'mess.conversations') send(message.id, { result: reader.list(p.after) });
         else if (message.method === 'mess.history') send(message.id, { result: await reader.history(p.id, p.from) });
+        else if (message.method === 'mess.event') send(message.id, { result: await reader.event(p.id, p.event) });
+        else if (message.method === 'mess.relations') send(message.id, { result: await reader.relations(p.id, p.event, p.kind, p.from) });
+        else if (message.method === 'mess.media') send(message.id, { result: await reader.media(p.id, p.event) });
         else if (message.method === 'mess.send') send(message.id, { result: await reader.send(p) });
         else if (message.method === 'mess.sendStatus') send(message.id, { result: reader.sendStatus(p.operationId) });
         else send(message.id, failure(404));

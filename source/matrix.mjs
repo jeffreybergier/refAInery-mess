@@ -1,13 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { openOutbox } from './outbox.mjs';
+import { mediaBytes, mediaInfo, messageTypes, project, redacted, relation, validEvent, text, problem } from './rich-matrix.mjs';
 
 const route = '/_matrix/client/v3';
 const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption', 'm.room.power_levels'];
 const roomId = /^![^\s/]{1,500}$/u;
 const cursorOK = value => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(value);
-const text = (value, length) => typeof value === 'string' ? value.slice(0, length) : '';
-const problem = (status, message) => Object.assign(new Error(message), { status });
 const values = object => Object.values(object ?? {});
 
 export async function openMatrixReader({ base, token, sources, stateFile, outboxFile, sendUser, fetch: request = globalThis.fetch }) {
@@ -31,8 +30,8 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
     if (saved.scope === scope && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
-  async function query(path, params, { timeout = 4000, method = 'GET', body } = {}) {
-    const url = new URL(route + path, origin);
+  async function query(path, params, { timeout = 4000, method = 'GET', body, prefix = route } = {}) {
+    const url = new URL(prefix + path, origin);
     url.search = new URLSearchParams(params);
     try {
       const response = await request(url, { method, headers: { Authorization: `Bearer ${token}`,
@@ -91,8 +90,9 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
     });
   }
 
-  const messageTypes = ['m.room.message', 'm.room.encrypted', 'm.sticker'];
-  const timelineTypes = [...stateTypes, ...messageTypes, ...(outbox ? ['com.beeper.message_send_status'] : [])];
+  // @relation(RF-SW-MESS-015, scope=line, role=Implementation)
+  const changeTypes = [...messageTypes, 'm.reaction', 'm.room.redaction'];
+  const timelineTypes = [...stateTypes, ...changeTypes, ...(outbox ? ['com.beeper.message_send_status'] : [])];
   const filter = JSON.stringify({ presence: { types: [] }, account_data: { types: [] }, room: {
     account_data: { types: [] }, ephemeral: { types: [] }, state: { types: stateTypes },
     timeline: { types: timelineTypes, limit: 30 },
@@ -145,7 +145,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
         const source = sourceFor(room);
         const before = sourceFor(snapshot.rooms[id]);
         if ((before || source) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
-        if (source && (joined.timeline?.limited || joined.timeline?.events?.some(event => messageTypes.includes(event.type)))) changed.add(id);
+        if (source && (joined.timeline?.limited || joined.timeline?.events?.some(event => changeTypes.includes(event.type)))) changed.add(id);
         if (outbox && source) outbox.observe({ id, provider: source.provider, account: source.account, sender: source.sender },
           joined.timeline?.events ?? []);
       }
@@ -170,8 +170,67 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
       throw error;
     }
   }
-  let syncing;
+  function visibleRoom(id) {
+    if (typeof id !== 'string' || !roomId.test(id)) throw problem(400, 'Invalid room.');
+    if (!snapshot.updatedAt) throw problem(503, 'Matrix conversations unavailable.');
+    if (!sourceFor(snapshot.rooms[id])) throw problem(404, 'Conversation not found.');
+    return `/rooms/${encodeURIComponent(id)}`;
+  }
+  async function fetchEvent(room, id) {
+    if (!validEvent(id)) throw problem(400, 'Invalid event ID.');
+    const path = visibleRoom(room);
+    const event = await query(`${path}/event/${encodeURIComponent(id)}`);
+    visibleRoom(room);
+    if (event?.event_id !== id || (event.room_id && event.room_id !== room)) throw problem(404);
+    return event;
+  }
+  let syncing, downloads = 0;
   return {
+    // @relation(RF-SW-MESS-015, scope=range_start, role=Implementation)
+    async event(room, id) {
+      const message = project(await fetchEvent(room, id));
+      if (!message) throw problem(404);
+      return message;
+    },
+    async relations(room, id, kind, from) {
+      if (!validEvent(id) || !['reactions', 'thread'].includes(kind) || (from !== undefined && !cursorOK(from))) throw problem(400);
+      const path = visibleRoom(room);
+      const type = kind === 'reactions' ? 'm.annotation' : 'm.thread';
+      const result = await query(`${path}/relations/${encodeURIComponent(id)}/${type}`, { limit: '30', ...(from ? { from } : {}) },
+        { prefix: '/_matrix/client/v1' });
+      visibleRoom(room);
+      if (!Array.isArray(result?.chunk)) throw problem(503);
+      const items = new Map();
+      for (const child of result.chunk.slice(0, 30)) {
+        if (!child || !validEvent(child.event_id) || redacted(child) || relation(child)?.rel_type !== type ||
+            relation(child).event_id !== id || (child.room_id && child.room_id !== room)) continue;
+        if (kind === 'thread') {
+          const message = project(child);
+          if (message) items.set(message.id, message);
+        } else if (child.type === 'm.reaction' && !Object.hasOwn(child, 'state_key') &&
+            typeof child.sender === 'string' && child.sender.length <= 255 && typeof relation(child).key === 'string' && relation(child).key.length <= 255) {
+          items.set(child.event_id, { id: child.event_id, sender: child.sender, key: relation(child).key });
+        }
+      }
+      return { items: [...items.values()], next: cursorOK(result.next_batch) && from !== result.next_batch ? result.next_batch : null };
+    },
+    // @relation(RF-SW-MESS-015, scope=range_end)
+    // @relation(RF-SW-MESS-014, scope=range_start, role=Implementation)
+    async media(room, id) {
+      if (downloads >= 4) throw problem(503, 'Media downloads are busy.');
+      downloads++;
+      try {
+        const attachment = mediaInfo(await fetchEvent(room, id));
+        if (!attachment?.ref) throw problem(404);
+        const url = new URL(`/_matrix/client/v1/media/download/${attachment.ref.map(encodeURIComponent).join('/')}`, origin);
+        const response = await request(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
+        const data = await mediaBytes(response);
+        visibleRoom(room);
+        return { data, kind: attachment.kind, mime: text(response.headers.get('content-type'), 120), name: attachment.name };
+      } catch (error) { throw error.status ? error : problem(503); }
+      finally { downloads--; }
+    },
+    // @relation(RF-SW-MESS-014, scope=range_end)
     close() { outbox?.close(); },
     async send(params) {
       if (!outbox) throw problem(403, 'Sending is disabled.');
@@ -192,26 +251,17 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
     },
     async history(id, from) {
       if (typeof id !== 'string' || !roomId.test(id) || (from !== undefined && !cursorOK(from))) throw problem(400, 'Invalid history request.');
-      if (!snapshot.updatedAt) throw problem(503, 'Matrix conversations unavailable.');
-      const room = snapshot.rooms[id];
-      if (!room || !view(id, room)) throw problem(404, 'Conversation not found.');
-      const reply = await query(`/rooms/${encodeURIComponent(id)}/messages`, { dir: 'b', limit: '30',
+      const path = visibleRoom(id);
+      const reply = await query(`${path}/messages`, { dir: 'b', limit: '30',
         filter: JSON.stringify({ lazy_load_members: true, types: messageTypes }), ...(from ? { from } : {}) });
+      visibleRoom(id);
       if (!Array.isArray(reply.chunk)) throw problem(503, 'Invalid Matrix history.');
       const members = new Map((reply.state ?? []).filter(event => event.type === 'm.room.member')
         .map(event => [event.state_key, text(event.content?.displayname, 200)]));
       const messages = new Map();
       for (const event of reply.chunk.slice(0, 30)) {
-        const key = text(event.event_id, 500);
-        if (!key || messages.has(key) || !Number.isFinite(event.origin_server_ts) || event.content?.['m.relates_to']?.rel_type === 'm.replace') continue;
-        const content = event.content ?? {};
-        let body;
-        if (event.type === 'm.room.encrypted') body = '[Encrypted message]';
-        if (event.type === 'm.sticker') body = '[Sticker]';
-        if (event.type === 'm.room.message') body = ['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) ?
-          text(content.body, 3000) : `[${({ 'm.image': 'Image', 'm.file': 'File', 'm.video': 'Video', 'm.audio': 'Audio' })[content.msgtype] || 'Unavailable message'}]`;
-        if (body !== undefined) messages.set(key, { id: key, sender: members.get(event.sender) || text(event.sender, 200) || 'Unknown sender',
-          timestamp: event.origin_server_ts, text: body });
+        const message = event && (!event.room_id || event.room_id === id) && project(event, members);
+        if (message && !messages.has(message.id)) messages.set(message.id, message);
       }
       return { messages: [...messages.values()].reverse(), next: cursorOK(reply.end) && reply.end !== from ? reply.end : null,
         coverage: 'partial' };
