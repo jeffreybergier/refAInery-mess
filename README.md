@@ -38,8 +38,8 @@ bridge. MESS accepts room invitations from those configured bridge identities.
 For bridges that publish `m.bridge` as a puppet, set `acceptPuppetBridgeEvents`
 to `true` on the source. MESS requires the event sender to be in the reserved
 `invitePrefix` on the bot's homeserver, the metadata's `bridgebot` to match
-`sender`, and the protocol to match. Puppet-attributed rooms stay read-only even
-if the source has text sending enabled. MESS does not send read receipts.
+`sender`, and the protocol to match. Puppet-attributed rooms are read-only by
+default. MESS does not send read receipts.
 Limit the reader to the intended
 homeserver/account. The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
@@ -54,7 +54,10 @@ user associated with `matrix.token`, and add `"sendText": true` only to the
 verified source. MESS checks the token identity, current room attribution and
 known Matrix send permissions. Encrypted Matrix rooms remain read-only. Without
 these opt-ins nothing is sent. The NOC composer preserves Unicode plain text
-up to 3,000 UTF-8 bytes and sends only after an explicit action.
+up to 3,000 UTF-8 bytes and sends only after an explicit action. For a verified
+bridge whose unencrypted puppet-owned rooms send status events as the room's
+puppet, also set `sendPuppetText: true` on that source. Only that room's exact
+puppet can advance its operation with a bridge acknowledgement.
 
 The private `matrix-outbox.sqlite` records intent before sending. Operation IDs
 have a seven-day lifetime; expired IDs are rejected and expired rows are pruned

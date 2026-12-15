@@ -27,11 +27,13 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
         (source.invitePrefix !== undefined && !/^@[a-z0-9_=-]{4,64}$/u.test(source.invitePrefix)) ||
         (source.acceptPuppetBridgeEvents !== undefined && (typeof source.acceptPuppetBridgeEvents !== 'boolean' ||
           (source.acceptPuppetBridgeEvents && (!source.invitePrefix || !userId.test(source.sender))))) ||
-        (source.sendText !== undefined && typeof source.sendText !== 'boolean')) ||
+        (source.sendText !== undefined && typeof source.sendText !== 'boolean') ||
+        (source.sendPuppetText !== undefined && (typeof source.sendPuppetText !== 'boolean' ||
+          (source.sendPuppetText && (!source.acceptPuppetBridgeEvents || !source.sendText))))) ||
       new Set(sources.map(({ sender, protocol }) => JSON.stringify([sender, protocol]))).size !== sources.length) {
     throw new Error('Invalid Matrix reader configuration.');
   }
-  const scope = createHash('sha256').update(JSON.stringify([2, base, token, sources, sendUser])).digest('hex');
+  const scope = createHash('sha256').update(JSON.stringify([3, base, token, sources, sendUser])).digest('hex');
   const empty = () => ({ scope, since: null, rooms: {}, invites: {}, updatedAt: null });
   let snapshot = empty(), available = false;
   try {
@@ -64,9 +66,16 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
     return bindings.length === 1 ? sources[bindings[0].source] ?? null : null;
   }
 
+  function sendStatusActor(room, source) {
+    const puppet = values(room.bindings)[0].puppet;
+    if (!puppet) return source.sender;
+    // An unencrypted DM uses its own puppet, not any other user in the reserved namespace.
+    return source.sendPuppetText && isBridgePuppet(source, puppet) ? puppet : null;
+  }
+
   function canSend(room, source) {
     return !!outbox && source?.sendText === true && available && Date.now() - snapshot.updatedAt < 30_000 &&
-      !room.encrypted && !values(room.bindings)[0]?.puppet && (room.sendAllowed ?? true);
+      !room.encrypted && (room.sendAllowed ?? true) && sendStatusActor(room, source) !== null;
   }
 
   function view(id, room) {
@@ -89,7 +98,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
       session, user: sendUser,
       getTarget(id) {
         const room = snapshot.rooms[id], source = sourceFor(room);
-        return canSend(room, source) ? { id, provider: source.provider, account: source.account, sender: source.sender } : null;
+        return canSend(room, source) ? { id, provider: source.provider, account: source.account, sender: sendStatusActor(room, source) } : null;
       },
       async dispatch(target, text, operationId) {
         const event = await query(`/rooms/${encodeURIComponent(target.id)}/send/m.room.message/${operationId}`, {},
@@ -146,7 +155,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
               source.sender === content.bridgebot && source.protocol === content.protocol?.id && isBridgePuppet(source, event.sender));
             delete room.bindings[key];
             if (index !== -1 && text(content.channel?.id, 500)) {
-              room.bindings[key] = { source: index, ...(puppet ? { puppet } : {}), title: text(content.channel.displayname, 200),
+              room.bindings[key] = { source: index, ...(puppet ? { puppet: event.sender } : {}), title: text(content.channel.displayname, 200),
                 kind: ['direct', 'group'].includes(content.channel.type) ? content.channel.type : '' };
             }
           }
@@ -156,8 +165,8 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
         const before = sourceFor(snapshot.rooms[id]);
         if ((before || source) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
         if (source && (joined.timeline?.limited || joined.timeline?.events?.some(event => changeTypes.includes(event.type)))) changed.add(id);
-        if (outbox && source && !values(room.bindings)[0].puppet) outbox.observe({ id, provider: source.provider, account: source.account, sender: source.sender },
-          joined.timeline?.events ?? []);
+        const sender = outbox && source ? sendStatusActor(room, source) : null;
+        if (sender) outbox.observe({ id, provider: source.provider, account: source.account, sender }, joined.timeline?.events ?? []);
       }
       const next = { scope, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;

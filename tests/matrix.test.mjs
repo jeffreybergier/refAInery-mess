@@ -104,7 +104,7 @@ test('incremental sync accepts omitted rooms and only joins invitations from con
   assert.deepEqual(joined, [line]);
 });
 
-test('opted-in bridge puppets identify read-only rooms only in their reserved namespace', async t => {
+test('reserved bridge puppets require a separate send opt-in and exact status sender', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-puppet-state-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const bot = '@applebot:matrix.test', puppet = '@apple_person:matrix.test', user = '@reader:matrix.test';
@@ -114,10 +114,20 @@ test('opted-in bridge puppets identify read-only rooms only in their reserved na
     return result;
   };
   const appleSource = { ...source('imessage', 'applebot'), invitePrefix: '@apple_', sendText: true };
+  let writes = 0, receiptSender;
   const options = { base: 'http://127.0.0.1:18008', token: 'fixture', sendUser: user,
     stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'send.db'), fetch: async (url, request) => {
+      if (request.method === 'PUT') {
+        assert.equal(decodeURIComponent(url.pathname.split('/')[5]), apple);
+        writes++;
+        return Response.json({ event_id: '$sent' });
+      }
       assert.equal(request.method, 'GET');
       if (url.pathname.endsWith('/account/whoami')) return Response.json({ user_id: user });
+      if (receiptSender) return Response.json({ next_batch: `receipt-${receiptSender}`, rooms: { join: {
+        [apple]: { timeline: { events: [{ type: 'com.beeper.message_send_status', sender: receiptSender,
+          content: { status: 'SUCCESS', 'm.relates_to': { rel_type: 'm.reference', event_id: '$sent' } } }] } },
+      } } });
       assert.equal(url.searchParams.has('since'), false);
       return Response.json({ next_batch: 'first', rooms: { join: {
         [apple]: room(events(puppet, bot)),
@@ -134,11 +144,28 @@ test('opted-in bridge puppets identify read-only rooms only in their reserved na
     assert.deepEqual(before.list().conversations.map(x => x.id), ['!bot:matrix.test']);
   } finally { before.close(); }
   const reader = await openMatrixReader({ ...options, sources: [{ ...appleSource, acceptPuppetBridgeEvents: true }] });
-  t.after(() => reader.close());
-  await reader.sync();
-  assert.deepEqual(reader.list().conversations.map(x => [x.id, x.sendText]), [[apple, false], ['!bot:matrix.test', true]]);
-  await assert.rejects(reader.send({ id: apple, provider: 'imessage', account: 'primary',
-    operationId: `${Date.now()}-${randomUUID()}`, text: 'not sent' }), { status: 403 });
+  const intent = { id: apple, provider: 'imessage', account: 'primary',
+    operationId: `${Date.now()}-${randomUUID()}`, text: 'fixture text' };
+  try {
+    await reader.sync();
+    assert.deepEqual(reader.list().conversations.map(x => [x.id, x.sendText]), [[apple, false], ['!bot:matrix.test', true]]);
+    await assert.rejects(reader.send(intent), { status: 403 });
+  } finally { reader.close(); }
+  assert.equal(writes, 0);
+  const enabled = await openMatrixReader({ ...options,
+    sources: [{ ...appleSource, acceptPuppetBridgeEvents: true, sendPuppetText: true }] });
+  t.after(() => enabled.close());
+  await enabled.sync();
+  assert.deepEqual(enabled.list().conversations.map(x => [x.id, x.sendText]), [[apple, true], ['!bot:matrix.test', true]]);
+  assert.equal((await enabled.send(intent)).status, 'matrix-accepted');
+  receiptSender = '@apple_other:matrix.test';
+  await enabled.sync();
+  assert.equal(enabled.sendStatus(intent.operationId).status, 'matrix-accepted');
+  receiptSender = puppet;
+  await enabled.sync();
+  assert.equal(enabled.sendStatus(intent.operationId).status, 'provider-accepted');
+  assert.equal((await enabled.send(intent)).status, 'provider-accepted');
+  assert.equal(writes, 1);
 });
 
 test('sending uses exact verified Matrix identity and room; encryption and room power disable it', async t => {
