@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMatrixReader } from '../source/matrix.mjs';
 
-const source = (provider, bot) => ({ provider, account: 'primary', sender: `@${bot}:matrix.test`, protocol: provider });
+const source = provider => ({ provider, account: 'primary', protocol: provider });
 const state = (sender, protocol, title = 'Same title') => [
   { type: 'm.room.name', state_key: '', content: { name: title } },
   { type: 'm.bridge', sender, state_key: 'bridge', content: { protocol: { id: protocol }, channel: { id: 'overlap' } } },
 ];
 const room = events => ({ state: { events } });
+const space = { type: 'm.room.create', state_key: '', content: { type: 'm.space' } };
 const line = '!line:matrix.test', apple = '!apple:matrix.test', other = '!unknown:matrix.test';
 
 test('read-only sync invalidates only visible rooms and does not expose event data', async t => {
@@ -20,9 +21,9 @@ test('read-only sync invalidates only visible rooms and does not expose event da
   let n = 0;
   const timeline = { timeline: { events: [{ type: 'm.room.message', content: { body: 'private' } }] } };
   const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
-    sources: [source('line', 'linebot')], fetch: async url => {
+    sources: [source('line')], fetch: async url => {
       assert.ok(JSON.parse(url.searchParams.get('filter')).room.timeline.types.includes('m.room.message'));
-      const join = [{ [line]: room(state('@linebot:matrix.test', 'line')), [other]: room([]) },
+      const join = [{ [line]: room(state('@linebot:matrix.test', 'line')), [other]: room([space]) },
         { [other]: timeline }, { [line]: timeline }, {}][n++];
       return Response.json({ next_batch: `batch-${n}`, rooms: { join } });
     } });
@@ -38,7 +39,7 @@ test('Matrix discovery, restart, attribution, leave and paginated read-only hist
   t.after(() => rm(dir, { recursive: true, force: true }));
   const calls = [];
   const options = { base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
-    sources: [source('line', 'linebot'), source('imessage', 'applebot')],
+    sources: [source('line'), source('imessage')],
     fetch: async (url, options) => {
       calls.push(url);
       assert.equal(options.headers.Authorization, 'Bearer fixture');
@@ -66,8 +67,11 @@ test('Matrix discovery, restart, attribution, leave and paginated read-only hist
   assert.throws(() => reader.list(), /unavailable/i);
   await reader.sync();
   const first = reader.list();
-  assert.deepEqual(first.conversations.map(x => [x.id, x.provider, x.account]), [[apple, 'imessage', 'primary'], [line, 'line', 'primary']]);
-  await assert.rejects(reader.history(other), { status: 404 });
+  assert.deepEqual(first.conversations.map(x => [x.id, x.provider, x.account]), [
+    ['!ambiguous:matrix.test', 'matrix', 'primary'], [apple, 'imessage', 'primary'], ['!bot:matrix.test', 'matrix', 'primary'],
+    [line, 'line', 'primary'], [other, 'line', 'primary'],
+  ]);
+  await assert.rejects(reader.history('!space:matrix.test'), { status: 404 });
   const history = await reader.history(line);
   assert.deepEqual(history.messages.map(message => [message.id, message.text]), [['$encrypted', '[Encrypted message]'], ['$same', '<img src=x>']]);
   assert.equal(history.next, 'older');
@@ -75,116 +79,60 @@ test('Matrix discovery, restart, attribution, leave and paginated read-only hist
   await reader.history(line, 'older');
   assert.equal(calls.at(-1).searchParams.get('from'), 'older');
   reader = await openMatrixReader(options);
-  assert.equal(reader.list().conversations.length, 2);
+  assert.equal(reader.list().conversations.length, 5);
   await reader.sync();
   assert.equal(calls.at(-1).searchParams.get('since'), 'first');
-  assert.deepEqual(reader.list().conversations.map(x => x.title), ['New name']);
+  assert.equal(reader.list().conversations.find(x => x.id === line).title, 'New name');
   await assert.rejects(reader.history(apple), { status: 404 });
 });
 
-test('incremental sync accepts omitted rooms and only joins invitations from configured bridges', async t => {
+test('joins any invitation, retries a rate limit, and ignores knocks and withdrawn invites', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-invites-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   let round = 0;
   const joined = [];
   const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
-    sources: [{ ...source('line', 'linebot'), invitePrefix: '@line_' }], fetch: async (url, options) => {
-      if (options.method === 'POST') { joined.push(decodeURIComponent(url.pathname.split('/').at(-1))); return Response.json({ room_id: line }); }
-      if (++round > 1) return Response.json({ next_batch: 'empty-response' });
+    sources: [], fetch: async (url, options) => {
+      if (options.method === 'POST') {
+        const id = decodeURIComponent(url.pathname.split('/').at(-1));
+        joined.push(id);
+        return round === 1 && id !== line ? Response.json({}, { status: 429 }) : Response.json({ room_id: id });
+      }
+      if (++round === 2) return Response.json({ next_batch: 'next', rooms: { join: { [line]: room([]) }, leave: { [other]: {} } } });
+      if (round > 2) return Response.json({ next_batch: 'empty-response' });
       const invite = sender => ({ invite_state: { events: [{ type: 'm.room.member', sender,
         state_key: '@reader:matrix.test', content: { membership: 'invite' } }] } });
       return Response.json({ next_batch: 'first', rooms: { invite: {
-        [line]: invite('@line_ghost:matrix.test'), [apple]: invite('@line_ghost:untrusted.test'), [other]: invite('@untrusted:matrix.test'),
-      } } });
+        [line]: invite('@line_ghost:matrix.test'), [apple]: {}, [other]: invite('@untrusted:matrix.test'),
+      }, knock: { '!knock:matrix.test': {} } } });
     } });
   await reader.sync();
-  assert.deepEqual(joined, [line]);
+  assert.deepEqual(joined, [line, apple, other]);
+  await reader.sync();
   await reader.sync();
   assert.equal(reader.list().stale, false);
-  assert.deepEqual(joined, [line]);
+  assert.deepEqual(reader.list().conversations.map(x => [x.id, x.provider]), [[line, 'matrix']]);
+  assert.deepEqual(joined, [line, apple, other, apple]);
 });
 
-test('reserved bridge puppets require a separate send opt-in and exact status sender', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'mess-puppet-state-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const bot = '@applebot:matrix.test', puppet = '@apple_person:matrix.test', user = '@reader:matrix.test';
-  const events = (sender, bridgebot, protocol = 'imessage') => {
-    const result = state(sender, protocol);
-    result[1].content.bridgebot = bridgebot;
-    return result;
-  };
-  const appleSource = { ...source('imessage', 'applebot'), invitePrefix: '@apple_', sendText: true };
-  let writes = 0, receiptSender;
-  const options = { base: 'http://127.0.0.1:18008', token: 'fixture', sendUser: user,
-    stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'send.db'), fetch: async (url, request) => {
-      if (request.method === 'PUT') {
-        assert.equal(decodeURIComponent(url.pathname.split('/')[5]), apple);
-        writes++;
-        return Response.json({ event_id: '$sent' });
-      }
-      assert.equal(request.method, 'GET');
-      if (url.pathname.endsWith('/account/whoami')) return Response.json({ user_id: user });
-      if (receiptSender) return Response.json({ next_batch: `receipt-${receiptSender}`, rooms: { join: {
-        [apple]: { timeline: { events: [{ type: 'com.beeper.message_send_status', sender: receiptSender,
-          content: { status: 'SUCCESS', 'm.relates_to': { rel_type: 'm.reference', event_id: '$sent' } } }] } },
-      } } });
-      assert.equal(url.searchParams.has('since'), false);
-      return Response.json({ next_batch: 'first', rooms: { join: {
-        [apple]: room(events(puppet, bot)),
-        '!bot:matrix.test': room(state(bot, 'imessage')),
-        '!forged:matrix.test': room(events('@untrusted:matrix.test', bot)),
-        '!remote:matrix.test': room(events('@apple_person:untrusted.test', bot)),
-        '!wrong-bot:matrix.test': room(events(puppet, '@anotherbot:matrix.test')),
-        '!wrong-protocol:matrix.test': room(events(puppet, bot, 'other')),
-      } } });
-    } };
-  const before = await openMatrixReader({ ...options, sources: [appleSource] });
-  try {
-    await before.sync();
-    assert.deepEqual(before.list().conversations.map(x => x.id), ['!bot:matrix.test']);
-  } finally { before.close(); }
-  const reader = await openMatrixReader({ ...options, sources: [{ ...appleSource, acceptPuppetBridgeEvents: true }] });
-  const intent = { id: apple, provider: 'imessage', account: 'primary',
-    operationId: `${Date.now()}-${randomUUID()}`, text: 'fixture text' };
-  try {
-    await reader.sync();
-    assert.deepEqual(reader.list().conversations.map(x => [x.id, x.sendText]), [[apple, false], ['!bot:matrix.test', true]]);
-    await assert.rejects(reader.send(intent), { status: 403 });
-  } finally { reader.close(); }
-  assert.equal(writes, 0);
-  const enabled = await openMatrixReader({ ...options,
-    sources: [{ ...appleSource, acceptPuppetBridgeEvents: true, sendPuppetText: true }] });
-  t.after(() => enabled.close());
-  await enabled.sync();
-  assert.deepEqual(enabled.list().conversations.map(x => [x.id, x.sendText]), [[apple, true], ['!bot:matrix.test', true]]);
-  assert.equal((await enabled.send(intent)).status, 'matrix-accepted');
-  receiptSender = '@apple_other:matrix.test';
-  await enabled.sync();
-  assert.equal(enabled.sendStatus(intent.operationId).status, 'matrix-accepted');
-  receiptSender = puppet;
-  await enabled.sync();
-  assert.equal(enabled.sendStatus(intent.operationId).status, 'provider-accepted');
-  assert.equal((await enabled.send(intent)).status, 'provider-accepted');
-  assert.equal(writes, 1);
-});
-
-test('sending uses exact verified Matrix identity and room; encryption and room power disable it', async t => {
+test('sending uses the selected joined Matrix room regardless of label, and Synapse enforces permissions', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-text-send-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const writes = [];
   const user = '@reader:matrix.test';
-  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', sendUser: user,
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', sendUser: user, sendText: true,
     stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'send.db'),
-    sources: [{ ...source('line', 'linebot'), sendText: true }], fetch: async (url, options) => {
+    sources: [source('line')], fetch: async (url, options) => {
       if (url.pathname.endsWith('/account/whoami')) return Response.json({ user_id: user });
       if (options.method === 'PUT') {
         writes.push([url.pathname, JSON.parse(options.body)]);
+        if (decodeURIComponent(url.pathname).includes(other)) return Response.json({}, { status: 403 });
         return Response.json({ event_id: '$sent' });
       }
       return Response.json({ next_batch: 'first', rooms: { join: {
-        [line]: room(state('@linebot:matrix.test', 'line')),
-        [apple]: room([...state('@linebot:matrix.test', 'line'), { type: 'm.room.encryption', state_key: '', content: {} }]),
-        [other]: room([...state('@linebot:matrix.test', 'line'), { type: 'm.room.power_levels', state_key: '', content: { events_default: 50 } }]),
+        [line]: room([]),
+        [apple]: room([{ type: 'm.room.encryption', state_key: '', content: {} }]),
+        [other]: room(state('@somebody:matrix.test', 'line')),
       } } });
     } });
   t.after(() => reader.close());
@@ -192,10 +140,13 @@ test('sending uses exact verified Matrix identity and room; encryption and room 
   assert.equal(reader.list().conversations.find(row => row.id === line).sendText, true);
   const id = () => `${Date.now()}-${randomUUID()}`;
   const operationId = id(), text = 'line one\n二行目 👍';
-  const intent = { text, provider: 'line', account: 'primary' };
+  const intent = { text, provider: 'matrix', account: 'primary' };
   const result = await reader.send({ ...intent, operationId, id: line });
   assert.equal(result.status, 'matrix-accepted');
   await assert.rejects(reader.send({ ...intent, operationId: id(), id: apple }), { status: 403 });
-  await assert.rejects(reader.send({ ...intent, operationId: id(), id: other }), { status: 403 });
-  assert.deepEqual(writes, [[`/_matrix/client/v3/rooms/${encodeURIComponent(line)}/send/m.room.message/${operationId}`, { msgtype: 'm.text', body: text }]]);
+  await assert.rejects(reader.send({ ...intent, operationId: id(), id: '!unjoined:matrix.test' }), { status: 403 });
+  const rejected = id();
+  assert.equal((await reader.send({ ...intent, operationId: rejected, id: other })).status, 'failed');
+  assert.deepEqual(writes, [[`/_matrix/client/v3/rooms/${encodeURIComponent(line)}/send/m.room.message/${operationId}`, { msgtype: 'm.text', body: text }],
+    [`/_matrix/client/v3/rooms/${encodeURIComponent(other)}/send/m.room.message/${rejected}`, { msgtype: 'm.text', body: text }]]);
 });

@@ -28,20 +28,15 @@ configuration directory with three mode-0600 files: `module.key` (the hub key),
 `matrix.token` (the non-admin Matrix client token), and `matrix.json`:
 
 ```json
-{"base":"http://127.0.0.1:18008","sources":[{"provider":"example","account":"primary","sender":"@examplebot:matrix.internal","protocol":"example"}]}
+{"base":"http://127.0.0.1:18008","sources":[{"provider":"example","account":"primary","protocol":"example"}]}
 ```
 
-`sender` and `protocol` identify a trusted source's `m.bridge` events; do not
-infer these from room names. A source may also set `invitePrefix` if its
-homeserver registration authoritatively reserves that user-ID prefix for the
-bridge. MESS accepts room invitations from those configured bridge identities.
-For bridges that publish `m.bridge` as a puppet, set `acceptPuppetBridgeEvents`
-to `true` on the source. MESS requires the event sender to be in the reserved
-`invitePrefix` on the bot's homeserver, the metadata's `bridgebot` to match
-`sender`, and the protocol to match. Puppet-attributed rooms are read-only by
-default. MESS does not send read receipts.
-Limit the reader to the intended
-homeserver/account. The service stores the room index and sync cursor atomically
+Use a dedicated account on the intended Synapse. MESS accepts every room
+invitation Synapse presents to that account and lists joined rooms other than
+spaces. Optional `sources` map a room's `m.bridge` protocol to a display label;
+missing or ambiguous metadata yields a generic Matrix label. Labels and
+metadata authors do not control joining, viewing, or sending. MESS does not
+send read receipts. The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
 bounded pages as requested, not copied to a local archive. The home/bridge
 retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
@@ -49,22 +44,18 @@ retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
 
 ### Text sending (opt-in)
 
-After verifying a source, set `sendUser` in `matrix.json` to the exact Matrix
-user associated with `matrix.token`, and add `"sendText": true` only to the
-verified source. MESS checks the token identity, current room attribution and
-known Matrix send permissions. Encrypted Matrix rooms remain read-only. Without
-these opt-ins nothing is sent. The NOC composer preserves Unicode plain text
-up to 3,000 UTF-8 bytes and sends only after an explicit action. For a verified
-bridge whose unencrypted puppet-owned rooms send status events as the room's
-puppet, also set `sendPuppetText: true` on that source. Only that room's exact
-puppet can advance its operation with a bridge acknowledgement.
+Set `sendUser` in `matrix.json` to the exact Matrix user associated with
+`matrix.token` and set the top-level `"sendText": true` to enable plain-text
+sending. Old per-source send options do not enable sending. MESS submits to
+exactly the selected joined room; Synapse checks permission to send to it.
+Encrypted Matrix rooms remain read-only. The NOC composer preserves Unicode
+plain text up to 3,000 UTF-8 bytes and sends only after an explicit action.
 
 The private `matrix-outbox.sqlite` records intent before sending. Operation IDs
 have a seven-day lifetime; expired IDs are rejected and expired rows are pruned
-on new sends. An ambiguous dispatch is not automatically retried. Matrix event
-creation and a reliably correlated bridge acknowledgement are separate statuses;
-when supported, configure the bridge to emit message status events. Neither is a
-claim that the recipient read the message. For isolated end-to-end verification,
+on new sends. An ambiguous dispatch is not automatically retried. The sender
+reports Matrix acceptance, not bridge acceptance, delivery, or a read receipt.
+For isolated end-to-end verification,
 run `node --test scripts/test-mess-send.mjs` from the umbrella checkout after
 bootstrapping the submodules. The fixture contacts no live provider.
 

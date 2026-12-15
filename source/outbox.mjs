@@ -30,18 +30,17 @@ export function openOutbox(path, { session, user, getTarget, dispatch }) {
     CREATE INDEX IF NOT EXISTS outbound_event ON outbound(room, event);
     UPDATE outbound SET status='unknown' WHERE status='pending';`);
   const get = db.prepare('SELECT * FROM outbound WHERE operation=?');
+  // Retain the old columns on disk so pending operations survive upgrading or rolling back.
   const append = db.prepare(`INSERT INTO outbound(operation,created,room,provider,account,bridge,text,session,status)
-    VALUES (?,?,?,?,?,?,?,?,'pending')`);
+    VALUES (?,?,?,'matrix','primary','',?,?,'pending')`);
   const prune = db.prepare('DELETE FROM outbound WHERE created < ?');
   const count = db.prepare('SELECT count(*) AS total FROM outbound');
   const done = db.prepare(`UPDATE outbound SET status=?, event=COALESCE(?,event)
     WHERE operation=? AND status='pending'`);
   const echo = db.prepare(`UPDATE outbound SET event=?, status='matrix-accepted'
-    WHERE operation=? AND room=? AND provider=? AND account=? AND bridge=? AND session=?
-      AND status IN ('pending','unknown') AND (event IS NULL OR event=?)`);
-  const receipt = db.prepare(`UPDATE outbound SET status=? WHERE room=? AND provider=? AND account=? AND bridge=?
-    AND event=? AND status IN ('pending','unknown','matrix-accepted')`);
-  const result = row => ({ operationId: row.operation, id: row.room, status: row.status, ...(row.event && { eventId: row.event }) });
+    WHERE operation=? AND room=? AND session=? AND status IN ('pending','unknown') AND (event IS NULL OR event=?)`);
+  const result = row => ({ operationId: row.operation, id: row.room,
+    status: row.status === 'provider-accepted' ? 'matrix-accepted' : row.status, ...(row.event && { eventId: row.event }) });
   return {
     close: () => db.close(),
     status(operationId) {
@@ -50,46 +49,40 @@ export function openOutbox(path, { session, user, getTarget, dispatch }) {
       if (!saved) throw fail(404, 'Send operation not found.');
       return result(saved);
     },
-    async send({ id, text, operationId, provider, account } = {}) {
+    async send({ id, text, operationId } = {}) {
       const created = validateId(operationId);
       if (typeof id !== 'string' || !room.test(id) || typeof text !== 'string' || !text.trim() || !text.isWellFormed() ||
-          Buffer.byteLength(text) > 3000 || ![provider, account].every(key => typeof key === 'string' && key.length > 0 && key.length <= 256)) {
+          Buffer.byteLength(text) > 3000) {
         throw fail(400, 'Invalid message or conversation.');
       }
       const saved = get.get(operationId);
       if (saved) {
-        if (saved.text !== text || saved.room !== id || saved.provider !== provider || saved.account !== account) {
+        if (saved.text !== text || saved.room !== id) {
           throw fail(409, 'Send operation already has a different intent.');
         }
         return result(saved);
       }
       const target = getTarget(id);
       if (!target) throw fail(403, 'This conversation is not currently enabled for sending.');
-      if (target.provider !== provider || target.account !== account) throw fail(409, 'Conversation routing has changed.');
       prune.run(Date.now() - week);
       if (count.get().total >= 10000) throw fail(503, 'MESS send ledger is full.');
-      append.run(operationId, created, id, target.provider, target.account, target.sender, text, session);
+      append.run(operationId, created, id, text, session);
       let status = 'unknown', event = null;
       try {
         const answer = await dispatch(target, text, operationId);
         if (validEvent(answer)) { status = 'matrix-accepted'; event = answer; }
       } catch (error) { if (error.definitelyRejected) status = 'failed'; }
-      // A trusted sync echo may already have advanced this pending operation.
+      // The Matrix sync echo may already have advanced this pending operation.
       done.run(status, event, operationId);
       return result(get.get(operationId));
     },
-    observe(target, events) {
+    // @relation(RF-SW-MESS-019, scope=line, role=Implementation)
+    observe(roomId, events) {
       for (const evt of events) {
         const operationId = evt.unsigned?.transaction_id;
         if (evt.type !== 'm.room.message' || evt.sender !== user || !validEvent(evt.event_id) ||
             typeof operationId !== 'string' || !operation.test(operationId)) continue;
-        echo.run(evt.event_id, operationId, target.id, target.provider, target.account, target.sender, session, evt.event_id);
-      }
-      for (const evt of events) {
-        const rel = evt.content?.['m.relates_to'];
-        if (evt.type !== 'com.beeper.message_send_status' || evt.sender !== target.sender || rel?.rel_type !== 'm.reference' || !validEvent(rel.event_id)) continue;
-        const status = evt.content.status === 'SUCCESS' ? 'provider-accepted' : evt.content.status === 'FAIL_PERMANENT' ? 'failed' : null;
-        if (status) receipt.run(status, target.id, target.provider, target.account, target.sender, rel.event_id);
+        echo.run(evt.event_id, operationId, roomId, session, evt.event_id);
       }
     },
   };

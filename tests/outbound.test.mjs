@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { openOutbox } from '../source/outbox.mjs';
 
 const id = time => `${time}-${randomUUID()}`;
-const route = { id: '!room:matrix.test', provider: 'line', account: 'primary', sender: '@bridge:matrix.test' };
+const route = { id: '!room:matrix.test' };
 const user = '@reader:matrix.test';
 
 async function setup(t) {
@@ -19,7 +19,7 @@ async function setup(t) {
 test('durable idempotency binds exact text and route; never redrives an ambiguous dispatch', async t => {
   const path = await setup(t);
   const operationId = id(Date.now());
-  const input = { id: route.id, provider: route.provider, account: route.account, text: ' hello\nこんにちは 🌈 ', operationId };
+  const input = { id: route.id, provider: 'line', account: 'primary', text: ' hello\nこんにちは 🌈 ', operationId };
   let writes = 0;
   const open = session => openOutbox(path, { session, user, getTarget: () => route, dispatch: async (target, text, txn) => {
     writes++;
@@ -36,9 +36,9 @@ test('durable idempotency binds exact text and route; never redrives an ambiguou
   assert.equal(writes, 1);
   await assert.rejects(ledger.send({ ...input, text: 'changed' }), { status: 409 });
   await assert.rejects(ledger.send({ ...input, id: '!wrong:matrix.test' }), { status: 409 });
-  await assert.rejects(ledger.send({ ...input, operationId: id(Date.now()), account: 'secondary' }), { status: 409 });
+  assert.equal((await ledger.send({ ...input, provider: 'matrix', account: 'secondary' })).status, 'unknown');
   assert.equal(writes, 1);
-  ledger.observe(route, [{ type: 'm.room.message', event_id: '$foreign-session', sender: user, unsigned: { transaction_id: operationId } }]);
+  ledger.observe(route.id, [{ type: 'm.room.message', event_id: '$foreign-session', sender: user, unsigned: { transaction_id: operationId } }]);
   assert.equal(ledger.status(operationId).status, 'unknown');
   ledger.close();
 });
@@ -46,7 +46,7 @@ test('durable idempotency binds exact text and route; never redrives an ambiguou
 test('an in-flight duplicate does not dispatch and a restart leaves the pending operation unknown', async t => {
   const path = await setup(t);
   const operationId = id(Date.now());
-  const intent = { id: route.id, provider: route.provider, account: route.account, text: 'one attempt', operationId };
+  const intent = { id: route.id, text: 'one attempt', operationId };
   let dispatched = 0;
   const open = () => openOutbox(path, { session: 'same', user, getTarget: () => route, dispatch: () => {
     dispatched++;
@@ -63,24 +63,24 @@ test('an in-flight duplicate does not dispatch and a restart leaves the pending 
   after.close();
 });
 
-test('Matrix success is distinct from authoritative provider success and trusted echo matches by transaction', async t => {
+test('only a Matrix echo for the room, account and transaction can reconcile an ambiguous send', async t => {
   const path = await setup(t), now = Date.now(), operationId = id(now), ambiguousId = id(now);
   const ledger = openOutbox(path, { session: 'same', user, getTarget: () => route,
     dispatch: async (_, __, txn) => { if (txn === ambiguousId) throw Error('timeout'); return '$accepted'; } });
   t.after(() => ledger.close());
-  const details = { id: route.id, provider: route.provider, account: route.account };
+  const details = { id: route.id };
   const send = operationId => ledger.send({ ...details, text: 'test', operationId });
   assert.deepEqual(await send(operationId), { operationId, id: route.id, status: 'matrix-accepted', eventId: '$accepted' });
   assert.equal((await send(ambiguousId)).status, 'unknown');
   const receipt = (sender, eventId) => ({ type: 'com.beeper.message_send_status', sender,
     content: { status: 'SUCCESS', 'm.relates_to': { rel_type: 'm.reference', event_id: eventId } } });
-  ledger.observe(route, [receipt('@untrusted:matrix.test', '$accepted')]);
+  const echo = { type: 'm.room.message', event_id: '$ambiguous', sender: user, unsigned: { transaction_id: ambiguousId } };
+  ledger.observe('!wrong:matrix.test', [echo]);
+  ledger.observe(route.id, [{ ...echo, sender: '@other:matrix.test' }, receipt('@bridge:matrix.test', '$ambiguous')]);
+  assert.equal(ledger.status(ambiguousId).status, 'unknown');
+  ledger.observe(route.id, [echo, receipt('@bridge:matrix.test', '$accepted')]);
   assert.equal(ledger.status(operationId).status, 'matrix-accepted');
-  ledger.observe(route, [receipt(route.sender, '$ambiguous'),
-    { type: 'm.room.message', event_id: '$ambiguous', sender: user, unsigned: { transaction_id: ambiguousId } },
-    receipt(route.sender, '$accepted')]);
-  assert.equal(ledger.status(operationId).status, 'provider-accepted');
-  assert.equal(ledger.status(ambiguousId).status, 'provider-accepted');
+  assert.equal(ledger.status(ambiguousId).status, 'matrix-accepted');
   await assert.rejects(send(id(now - 8 * 24 * 3600000)), { status: 400 });
   await assert.rejects(ledger.send({ ...details, text: '  ', operationId: id(now) }), { status: 400 });
 });
