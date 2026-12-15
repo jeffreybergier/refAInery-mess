@@ -8,6 +8,13 @@ const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encrypti
 const roomId = /^![^\s/]{1,500}$/u;
 const cursorOK = value => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(value);
 const values = object => Object.values(object ?? {});
+const userId = /^@[^\s:]+:[^\s]+$/u;
+
+function isBridgePuppet(source, sender) {
+  if (!source.invitePrefix || typeof sender !== 'string' || !sender.startsWith(source.invitePrefix)) return false;
+  const colon = sender.indexOf(':');
+  return colon >= source.invitePrefix.length && sender.slice(colon) === source.sender.slice(source.sender.indexOf(':'));
+}
 
 export async function openMatrixReader({ base, token, sources, stateFile, outboxFile, sendUser, fetch: request = globalThis.fetch }) {
   const origin = new URL(base);
@@ -18,6 +25,8 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
       sources.some(source => !source || !['provider', 'account', 'sender', 'protocol'].every(key =>
         typeof source[key] === 'string' && source[key].length > 0 && source[key].length <= 256) ||
         (source.invitePrefix !== undefined && !/^@[a-z0-9_=-]{4,64}$/u.test(source.invitePrefix)) ||
+        (source.acceptPuppetBridgeEvents !== undefined && (typeof source.acceptPuppetBridgeEvents !== 'boolean' ||
+          (source.acceptPuppetBridgeEvents && (!source.invitePrefix || !userId.test(source.sender))))) ||
         (source.sendText !== undefined && typeof source.sendText !== 'boolean')) ||
       new Set(sources.map(({ sender, protocol }) => JSON.stringify([sender, protocol]))).size !== sources.length) {
     throw new Error('Invalid Matrix reader configuration.');
@@ -57,7 +66,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
 
   function canSend(room, source) {
     return !!outbox && source?.sendText === true && available && Date.now() - snapshot.updatedAt < 30_000 &&
-      !room.encrypted && (room.sendAllowed ?? true);
+      !room.encrypted && !values(room.bindings)[0]?.puppet && (room.sendAllowed ?? true);
   }
 
   function view(id, room) {
@@ -73,7 +82,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
 
   let outbox;
   if (sendUser !== undefined) {
-    if (typeof sendUser !== 'string' || !/^@[^\s:]+:[^\s]+$/u.test(sendUser) || !outboxFile ||
+    if (typeof sendUser !== 'string' || !userId.test(sendUser) || !outboxFile ||
         (await query('/account/whoami')).user_id !== sendUser) throw new Error('Matrix send identity is unverified.');
     const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
     outbox = openOutbox(outboxFile, {
@@ -113,9 +122,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
         if (!roomId.test(id)) continue;
         delete invites[id];
         const event = invited.invite_state?.events?.find(event => event.type === 'm.room.member' && event.content?.membership === 'invite');
-        if (typeof event?.sender === 'string' && sources.some(source => event.sender === source.sender ||
-            (source.invitePrefix && event.sender.startsWith(source.invitePrefix) &&
-              event.sender.slice(event.sender.indexOf(':')) === source.sender.slice(source.sender.indexOf(':'))))) invites[id] = true;
+        if (event && sources.some(source => event.sender === source.sender || isBridgePuppet(source, event.sender))) invites[id] = true;
       }
       for (const [id, joined] of Object.entries(reply.rooms?.join ?? {})) {
         if (!roomId.test(id)) continue;
@@ -133,10 +140,13 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
           }
           if (event.type === 'm.bridge' && typeof event.state_key === 'string') {
             const key = `state:${event.state_key}`;
-            const index = sources.findIndex(source => source.sender === event.sender && source.protocol === content.protocol?.id);
+            let index = sources.findIndex(source => source.sender === event.sender && source.protocol === content.protocol?.id);
+            const puppet = index === -1;
+            if (puppet) index = sources.findIndex(source => source.acceptPuppetBridgeEvents === true &&
+              source.sender === content.bridgebot && source.protocol === content.protocol?.id && isBridgePuppet(source, event.sender));
             delete room.bindings[key];
             if (index !== -1 && text(content.channel?.id, 500)) {
-              room.bindings[key] = { source: index, title: text(content.channel.displayname, 200),
+              room.bindings[key] = { source: index, ...(puppet ? { puppet } : {}), title: text(content.channel.displayname, 200),
                 kind: ['direct', 'group'].includes(content.channel.type) ? content.channel.type : '' };
             }
           }
@@ -146,7 +156,7 @@ export async function openMatrixReader({ base, token, sources, stateFile, outbox
         const before = sourceFor(snapshot.rooms[id]);
         if ((before || source) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
         if (source && (joined.timeline?.limited || joined.timeline?.events?.some(event => changeTypes.includes(event.type)))) changed.add(id);
-        if (outbox && source) outbox.observe({ id, provider: source.provider, account: source.account, sender: source.sender },
+        if (outbox && source && !values(room.bindings)[0].puppet) outbox.observe({ id, provider: source.provider, account: source.account, sender: source.sender },
           joined.timeline?.events ?? []);
       }
       const next = { scope, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };

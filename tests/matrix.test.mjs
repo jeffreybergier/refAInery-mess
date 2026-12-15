@@ -104,6 +104,43 @@ test('incremental sync accepts omitted rooms and only joins invitations from con
   assert.deepEqual(joined, [line]);
 });
 
+test('opted-in bridge puppets identify read-only rooms only in their reserved namespace', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-puppet-state-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bot = '@applebot:matrix.test', puppet = '@apple_person:matrix.test', user = '@reader:matrix.test';
+  const events = (sender, bridgebot, protocol = 'imessage') => {
+    const result = state(sender, protocol);
+    result[1].content.bridgebot = bridgebot;
+    return result;
+  };
+  const appleSource = { ...source('imessage', 'applebot'), invitePrefix: '@apple_', sendText: true };
+  const options = { base: 'http://127.0.0.1:18008', token: 'fixture', sendUser: user,
+    stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'send.db'), fetch: async (url, request) => {
+      assert.equal(request.method, 'GET');
+      if (url.pathname.endsWith('/account/whoami')) return Response.json({ user_id: user });
+      assert.equal(url.searchParams.has('since'), false);
+      return Response.json({ next_batch: 'first', rooms: { join: {
+        [apple]: room(events(puppet, bot)),
+        '!bot:matrix.test': room(state(bot, 'imessage')),
+        '!forged:matrix.test': room(events('@untrusted:matrix.test', bot)),
+        '!remote:matrix.test': room(events('@apple_person:untrusted.test', bot)),
+        '!wrong-bot:matrix.test': room(events(puppet, '@anotherbot:matrix.test')),
+        '!wrong-protocol:matrix.test': room(events(puppet, bot, 'other')),
+      } } });
+    } };
+  const before = await openMatrixReader({ ...options, sources: [appleSource] });
+  try {
+    await before.sync();
+    assert.deepEqual(before.list().conversations.map(x => x.id), ['!bot:matrix.test']);
+  } finally { before.close(); }
+  const reader = await openMatrixReader({ ...options, sources: [{ ...appleSource, acceptPuppetBridgeEvents: true }] });
+  t.after(() => reader.close());
+  await reader.sync();
+  assert.deepEqual(reader.list().conversations.map(x => [x.id, x.sendText]), [[apple, false], ['!bot:matrix.test', true]]);
+  await assert.rejects(reader.send({ id: apple, provider: 'imessage', account: 'primary',
+    operationId: `${Date.now()}-${randomUUID()}`, text: 'not sent' }), { status: 403 });
+});
+
 test('sending uses exact verified Matrix identity and room; encryption and room power disable it', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-text-send-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

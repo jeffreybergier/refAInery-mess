@@ -34,8 +34,13 @@ configuration directory with three mode-0600 files: `module.key` (the hub key),
 `sender` and `protocol` identify a trusted source's `m.bridge` events; do not
 infer these from room names. A source may also set `invitePrefix` if its
 homeserver registration authoritatively reserves that user-ID prefix for the
-bridge. MESS accepts room invitations from those configured bridge identities;
-it does not send chat messages or read receipts. Limit the reader to the intended
+bridge. MESS accepts room invitations from those configured bridge identities.
+For bridges that publish `m.bridge` as a puppet, set `acceptPuppetBridgeEvents`
+to `true` on the source. MESS requires the event sender to be in the reserved
+`invitePrefix` on the bot's homeserver, the metadata's `bridgebot` to match
+`sender`, and the protocol to match. Puppet-attributed rooms stay read-only even
+if the source has text sending enabled. MESS does not send read receipts.
+Limit the reader to the intended
 homeserver/account. The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
 bounded pages as requested, not copied to a local archive. The home/bridge
