@@ -61,8 +61,11 @@ read-only in MESS. Missing or invalid mail configuration does not stop Matrix.
 
 The Mail page searches the selected mailbox by sender, subject or (for pimdir)
 indexed body text. It reports the history bounds and incomplete index coverage
-when available. Plain text is preferred and long bodies can be expanded. HTML
-is reduced to passive formatting in a sandbox with remote content blocked.
+when available. The view is chosen by the message content type: plain text when a
+plain-text part is present, HTML otherwise. An Auto / HTML / plain-text
+selector lets you override the default and hold an explicit view. Plain
+text is preferred and long bodies can be expanded. HTML is reduced to
+passive formatting in a sandbox with remote content blocked.
 Incoming attachments up to 4 MiB can be downloaded as files.
 
 Opening an unread message in a writable pimdir account queues a separate
