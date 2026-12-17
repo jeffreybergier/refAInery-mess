@@ -8,13 +8,18 @@ const account = value('account');
 const from = { email: 'sender@example.test' }, alice = { email: 'alice@example.test' };
 const subject = 'Fixture email';
 const row = { id: '17', subject, from: [alice], to: [from], flags: [] };
-const mailboxes = [{ id: `${account}/inbox`, role: 'inbox' }, { id: `${account}/sent`, role: 'sent' }];
+const mailboxes = [{ id: `${account}/inbox`, role: 'inbox', coverage: { since: null, until: null } },
+  { id: `${account}/sent`, role: 'sent' }, { id: `${account}/trash`, role: 'trash' }];
 let data;
 switch (`${command} ${subcommand}`) {
   case 'account list': data = { accounts: ['first', 'second'].map(name => ({ name, backends: ['pimdir'] })) }; break;
-  case 'mailbox list': data = { mailboxes }; break;
+  case 'mailbox list': case 'pimdir mailbox': data = { mailboxes }; break;
   case 'envelope list': data = { envelopes: value('mailbox') === `${account}/inbox` ? [row] : [], nextPage: null }; break;
-  case 'message read': data = { ...row, text: `Body for ${account}`, headers: { to: [from], cc: [] } }; break;
+  case 'message read': data = { ...row, text: `Body for ${account}`, html: `<p>Body for ${account}</p>`, headers: { to: [from], cc: [] },
+    parts: [{ id: '2', role: 'attachment', filename: 'fixture.bin', size: 3 }, { id: '3', role: 'attachment', size: 8 * 1024 * 1024 }] }; break;
+  case 'pimdir search': data = { hits: [{ ...row, mailboxes: [mailboxes[0].id] }], coverage: { complete: false, bodiless: 1 }, nextPage: null }; break;
+  case 'attachment download': data = { id: args.at(-1), data: 'AAEC', size: 3 }; break;
+  case 'flag add': case 'message move': data = { count: 1, queued: true, errors: [] }; break;
   case 'pimdir thread': data = { count: 1, hits: [{ ...row, mailboxes: [mailboxes[0].id] }] }; break;
   case 'message compose':
   case 'message reply': {

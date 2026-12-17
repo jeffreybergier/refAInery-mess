@@ -1,16 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { brief, discoverMailboxes, fail, opt, readMail, searchMail, triageMail, valid } from './mail-client.mjs';
 
-const fail = status => Object.assign(new Error('Mail request unavailable.'), { status });
-const valid = (value, max = 512) => typeof value === 'string' && value.length > 0 &&
-  value.length <= max && value.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(value);
 const field = (value, max) => value === '' || valid(value, max);
 const email = value => valid(value, 254) && /^[^\s@,<>";:()\\]+@[^\s@,<>";:()\\]+$/u.test(value);
 const addresses = value => (value ?? []).map(({ email, name }) => ({ email, name }));
-const brief = row => ({ id: row.id, subject: row.subject, from: row.from, to: row.to, date: row.date,
-  seen: row.flags?.some(flag => flag.iana === 'seen') === true });
-const opt = (key, value) => `--${key}=${value}`;
 const pathOK = value => valid(value, 4096) && isAbsolute(value);
 const ttl = 15 * 60 * 1000;
 
@@ -19,24 +14,27 @@ function cli({ executable, config }) {
   return (args, input = '') => new Promise((resolve, reject) => {
     const child = spawn(executable, ['--config', config, '--json', ...args], { stdio: ['pipe', 'pipe', 'ignore'] });
     const chunks = [];
-    let size = 0, stopped = false;
-    const timer = setTimeout(stop, 8000);
-    function stop() { stopped = true; child.kill('SIGKILL'); }
+    let size = 0, stopped;
+    const timer = setTimeout(() => stop(503), 8000);
+    function stop(status) { stopped ??= status; child.kill('SIGKILL'); }
     child.stdout.on('data', chunk => {
       size += chunk.length;
-      if (size > 8 * 1024 * 1024) stop();
+      if (size > 8 * 1024 * 1024) stop(413);
       else if (!stopped) chunks.push(chunk);
     });
     child.stdin.on('error', () => {}); // An early CLI exit is handled by close.
     child.on('error', () => { clearTimeout(timer); reject(fail(503)); });
     child.on('close', code => {
       clearTimeout(timer);
+      if (stopped) return reject(fail(stopped));
       try {
-        if (stopped) throw fail(503);
         const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (code === 0 || (code === 3 && args[0] === 'envelope' && Array.isArray(result.envelopes))) return resolve(result);
+        const partial = (args[0] === 'envelope' && Array.isArray(result.envelopes)) ||
+          (args[0] === 'pimdir' && args[1] === 'search' && Array.isArray(result.hits));
+        if (code === 0 || (code === 3 && partial)) return resolve(result);
         const errorCode = result?.code ?? result?.error?.code;
-        reject(fail(errorCode === 'body-pending' ? 409 : ['mailbox-not-found', 'message-not-found'].includes(errorCode) ? 404 : 503));
+        reject(fail(errorCode === 'body-pending' ? 409 : ['mailbox-not-found', 'message-not-found', 'attachment-not-found'].includes(errorCode) ? 404 :
+          ['search-unsupported', 'capability-missing'].includes(errorCode) ? 422 : errorCode === 'attachment-too-large' ? 413 : 503));
       } catch { reject(fail(503)); }
     });
     child.stdin.end(input);
@@ -87,7 +85,7 @@ export function createMail(settings, run = cli(settings)) {
     const account = (await discover()).find(row => row.name === p.account);
     if (!account) throw fail(404);
     const scope = [opt('account', account.name), ...(account.local ? ['--backend=pimdir'] : [])];
-    const mailboxes = async () => (await run(['mailbox', 'list', ...scope])).mailboxes.map(({ id, name, role }) => ({ id, name, role }));
+    const mailboxes = () => discoverMailboxes(run, scope, account.local);
     if (action === 'mailboxes') return { mailboxes: await mailboxes() };
     if (action === 'thread') {
       if (!account.local || !valid(p.id)) throw fail(400);
@@ -95,7 +93,7 @@ export function createMail(settings, run = cli(settings)) {
       return { messages: result.hits.slice(0, 100).map(row => ({ ...brief(row),
         mailbox: row.mailboxes?.[0] })), count: result.count ?? result.hits.length };
     }
-    if (action === 'list' || action === 'read') {
+    if (['list', 'read', 'search', 'content', 'attachment', 'flag', 'move'].includes(action)) {
       if (!valid(p.mailbox)) throw fail(400);
       const target = [...scope, opt('mailbox', p.mailbox)];
       if (action === 'list') {
@@ -103,11 +101,9 @@ export function createMail(settings, run = cli(settings)) {
         const result = await run(['envelope', 'list', ...target, '--page-size=25', ...(p.page ? [opt('page-token', p.page)] : [])]);
         return { messages: result.envelopes.map(brief), nextPage: result.nextPage, errorCount: result.errors?.length ?? 0 };
       }
-      if (!valid(p.id)) throw fail(400);
-      const row = await run(['message', 'read', ...target, '--', p.id]);
-      const text = typeof row.text === 'string' ? row.text : '';
-      return { ...brief(row), to: row.headers?.to ?? [], cc: row.headers?.cc ?? [], text: text.slice(0, 80000),
-        truncated: text.length > 80000, htmlOnly: !text && Boolean(row.html) };
+      if (action === 'search') return searchMail(run, scope, account.local, p);
+      if (action === 'flag' || action === 'move') return triageMail(run, scope, account.local, action, p);
+      return readMail(run, target, action, p);
     }
     if (!['draft', 'review'].includes(action)) throw fail(404);
     if (!account.local) throw fail(403);

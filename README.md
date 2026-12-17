@@ -59,16 +59,27 @@ It prefers `pimdir` when available and supports thread lookup and queueing on
 that backend. Other accounts are discoverable and browsable via the CLI but
 read-only in MESS. Missing or invalid mail configuration does not stop Matrix.
 
-Mail reads do not mark messages seen. The UI displays only plain text and
-loads another page or thread when requested. Queueing requires a single
-mailbox with the Sent role, and uses its native ID in the same operation as
+The Mail page searches the selected mailbox by sender, subject or (for pimdir)
+indexed body text. It reports the history bounds and incomplete index coverage
+when available. Plain text is preferred and long bodies can be expanded. HTML
+is reduced to passive formatting in a sandbox with remote content blocked.
+Incoming attachments up to 4 MiB can be downloaded as files.
+
+Opening an unread message in a writable pimdir account queues a separate
+mark-read change; the read itself has no side effect. MESS also offers explicit
+read and flag changes, same-account moves, Archive, Trash, and Restore. Archive
+and Trash require a unique matching mailbox role. Restore can suggest the
+original folder when known in the current page, or the user can choose one.
+There is no permanent deletion. Other backends remain read-only.
+
+Queueing mail requires a single mailbox with the Sent role, and uses its native ID in the same operation as
 `--send`. The sender is the Himalaya account's configured From address, not its
 login address. Review confirms From, To, Cc, Bcc, subject and body. A review
 token is valid for at most 15 minutes in the same MESS process and can queue
 only once. If the outcome is unknown after a restart or timeout, check the
 Himalaya queue or Sent before starting again. Neverest still owns delivery and
-sync; **Refresh view** only rereads Himalaya. Move/delete, HTML rendering,
-attachments, and sender selection are not part of this release.
+sync; **Refresh view** only rereads Himalaya. HTML composition, outbound
+attachments, permanent deletion, and sender selection are out of scope.
 
 ### Text sending (opt-in)
 
@@ -166,7 +177,7 @@ live Messages records.
 Next: verify SSH reads from the deployed MESS service and connect the live
 stream. Keep any cache private until NOC's PAT-protected path exists. Reactions
 and sending need exact routing and durable outbound tracking (RF-SYS-062/063)
-before enabling live writes. LINE and email (RF-SYS-067) remain future MESS
-work. Contact cards, calendars, and personal photo management belong to BUNK;
+before enabling live writes. LINE remains future MESS work. For the implemented
+portion of email (RF-SYS-067), see Mail through Himalaya above. Contact cards, calendars, and personal photo management belong to BUNK;
 see `refAInery-spec/requirements/bunk-system.sdoc`. Images attached to email
 or chat remain in MESS.

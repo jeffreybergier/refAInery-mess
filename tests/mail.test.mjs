@@ -12,7 +12,7 @@ function fixture(queued = true, hasSent = true) {
     calls.push({ args, input });
     const option = name => args.find(x => x.startsWith(`--${name}=`))?.split(/=(.*)/s)[1];
     if (args[0] === 'account') return { accounts: [{ name: 'direct', backends: ['imap'] }, { name: account, backends: ['pimdir'] }] };
-    if (args[0] === 'mailbox') return { mailboxes: [...(hasSent ? [{ id: 'full/sent', name: 'Sent', role: 'sent' }] : []), { id: mailbox, name: 'Archive' }] };
+    if (args[0] === 'mailbox' || args[1] === 'mailbox') return { mailboxes: [...(hasSent ? [{ id: 'full/sent', name: 'Sent', role: 'sent' }] : []), { id: mailbox, name: 'Archive' }] };
     if (args[0] === 'envelope') return { envelopes: [{ id, flags: [{ iana: 'seen' }] }], nextPage: 'opaque', errors: [{}] };
     if (args[0] === 'pimdir') return { hits: [{ id, mailboxes: [mailbox] }] };
     if (args[1] === 'read') return { id, headers: { from: [from] }, text: 'plain', html: '<img src=bad>' };
