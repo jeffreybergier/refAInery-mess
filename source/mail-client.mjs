@@ -125,3 +125,35 @@ export async function triageMail(run, scope, local, action, p) {
   if (result.count !== 1 || result.errors?.length || typeof result.queued !== 'boolean') throw fail(503);
   return { status: result.queued ? 'queued' : 'applied' };
 }
+
+function rowDate(value) {
+  if (!valid(value, 64) || !Number.isFinite(Date.parse(value))) return null;
+  return value;
+}
+
+// @relation(RF-SW-MAIL-007, scope=line, role=Implementation)
+export async function outboxMail(run, scope, local) {
+  if (!local) throw fail(403);
+  const result = await run(['pimdir', 'queue', 'list', ...scope]);
+  const pick = row => ({
+    id: Number.isSafeInteger(row?.row) ? row.row : null,
+    handle: valid(row?.handle, 256) ? row.handle : null,
+    kind: valid(row?.kind, 64) ? row.kind : 'unknown',
+    subject: valid(row?.subject, 512) ? row.subject : null,
+    collection: valid(row?.collection, 512) ? row.collection : null,
+    itemId: valid(row?.itemId, 128) ? row.itemId : null,
+    linkId: valid(row?.linkId, 128) ? row.linkId : null,
+    queuedAt: rowDate(row?.queuedAt),
+    attempts: Number.isSafeInteger(row?.attempts) && row.attempts >= 0 ? row.attempts : 0,
+    unconfirmed: row?.unconfirmed === true,
+    error: valid(row?.error, 512) ? row.error : null,
+  });
+  const rows = [];
+  for (const row of result?.actions ?? []) rows.push({ ...pick(row), state: row?.unconfirmed === true ? 'unconfirmed' : 'pending' });
+  for (const row of result?.parked ?? []) rows.push({ ...pick(row), state: 'parked' });
+  const refused = (result?.refused ?? [])
+    .filter(row => row && valid(row.collection, 512) && valid(row.source, 128) && valid(row.reason, 512) && valid(row.itemId, 128))
+    .map(row => ({ collection: row.collection, itemId: row.itemId, source: row.source, reason: row.reason,
+      refusedAt: rowDate(row.refusedAt) }));
+  return { rows, refused, errorCount: Array.isArray(result?.errors) ? result.errors.length : 0 };
+}

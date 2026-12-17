@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
 const [configFlag, config, json, command, subcommand, ...args] = process.argv.slice(2);
 if (configFlag !== '--config' || json !== '--json' || !config) process.exit(2);
 const log = readFileSync(config, 'utf8');
@@ -22,17 +23,28 @@ switch (`${command} ${subcommand}`) {
   case 'flag add': case 'message move': data = { count: 1, queued: true, errors: [] }; break;
   case 'pimdir thread': data = { count: 1, hits: [{ ...row, mailboxes: [mailboxes[0].id] }] }; break;
   case 'message compose':
-  case 'message reply': {
+  case 'message reply':
+  case 'message forward': {
     const body = readFileSync(0, 'utf8');
+    const subjectValue = value('subject') ?? (subcommand === 'reply' ? `Re: ${subject}` : subcommand === 'forward' ? `Fwd: ${subject}` : '');
     if (args.includes('--send')) {
       appendFileSync(log, `${JSON.stringify({ subcommand, account, mailbox: value('mailbox'), save: value('save'),
-        to: value('to'), cc: value('cc'), bcc: value('bcc'), id: args.at(-1), body })}\n`);
+        to: value('to'), cc: value('cc'), bcc: value('bcc'), subject: subjectValue, id: args.at(-1), body,
+        attach: args.filter(arg => arg.startsWith('--attach=')).map(arg => arg.slice('--attach='.length)) })}\n`);
       data = { saved: true, queued: true, sent: false };
     } else {
       const address = key => value(key)?.split(',').map(email => ({ email })) ?? [];
+      const attachments = args.filter(arg => arg.startsWith('--attach=')).map(arg => {
+        const path = arg.slice('--attach='.length);
+        return { filename: basename(path), mime: null, size: statSync(path).size };
+      });
       data = { from, to: address('to').length ? address('to') : subcommand === 'reply' ? [alice] : [], cc: address('cc'),
-        bcc: address('bcc'), subject: value('subject') ?? (subcommand === 'reply' ? `Re: ${subject}` : ''), body };
+        bcc: address('bcc'), subject: subjectValue, body, attachments };
     }
+    break;
+  }
+  case 'pimdir queue list': {
+    data = process.env.MESS_QUEUE ? JSON.parse(process.env.MESS_QUEUE) : { actions: [], parked: [], refused: [], errors: [] };
     break;
   }
   default: process.exit(2);

@@ -77,12 +77,32 @@ There is no permanent deletion. Other backends remain read-only.
 
 Queueing mail requires a single mailbox with the Sent role, and uses its native ID in the same operation as
 `--send`. The sender is the Himalaya account's configured From address, not its
-login address. Review confirms From, To, Cc, Bcc, subject and body. A review
-token is valid for at most 15 minutes in the same MESS process and can queue
-only once. If the outcome is unknown after a restart or timeout, check the
-Himalaya queue or Sent before starting again. Neverest still owns delivery and
-sync; **Refresh view** only rereads Himalaya. HTML composition, outbound
-attachments, permanent deletion, and sender selection are out of scope.
+login address. Review confirms From, To, Cc, Bcc, subject, the files attached
+and body. A review token is valid for at most 15 minutes in the same MESS
+process and can queue only once. If the outcome is unknown after a restart or
+timeout, check the Himalaya queue or Sent before starting again. Neverest still
+owns delivery and sync; **Refresh view** only rereads Himalaya.
+
+The Mail page shows a read-only **Outbox** for the selected writable pimdir
+account: pending, parked and unconfirmed sends with their subject, kind,
+collection, attempts and error, plus per-message refusals that stand on an
+applied row. After a reviewed send, MESS reports the actual queued state and,
+when the unified send receipt carries no queue handle, correlates only when
+exactly one matching submit row exists at or after the send. Delivery is never
+claimed from this evidence. HTML composition, aliases and sender selection,
+and queue cancellation are out of scope.
+
+Drafts are resumable in the browser for the account, mailbox and compose
+context: edits persist in `localStorage` across reloads, and a restored draft
+never claims to have been saved to a mailbox. New mail, replies and forwards
+share the same explicit review step; a forward quotes the source body and
+carries its attachments through the configured send path. Outbound attachments
+are bounded (three files, 2 MiB each), validated before the review step, kept in
+a private temporary directory, and deleted once the send completes. Attachment
+bytes are never sent to the browser: only names and sizes appear in the preview.
+Non-pimdir accounts are read-only and labeled as such; sending and threading
+are visibly disabled. Alias selection or additional sending backends are out
+of scope until such accounts are part of the intended daily workflow.
 
 ### Text sending (opt-in)
 
