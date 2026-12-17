@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { openMatrixReader } from './matrix.mjs';
+import { createMail } from './mail.mjs';
 
 const env = process.env;
 const config = env.REFAINERY_MESS_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'refainery', 'mess');
@@ -33,12 +34,12 @@ async function privateDirectory(path, create = false) {
 }
 
 let publishChange;
-function serve(reader, key) {
+function serve(reader, key, mail) {
   return new Promise(resolve => {
     const peer = socket = new WebSocket(`ws://127.0.0.1:${port}/modules/mess`, 'refainery.module.v2', {
       headers: { Authorization: `Bearer ${key}` }, maxPayload: 16 * 1024, handshakeTimeout: 3000,
     });
-    let registered = false, inFlight = 0;
+    let registered = false, inFlight = 0, mailInFlight = 0;
     const send = (id, data) => {
       if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ jsonrpc: '2.0', id, ...data }), error => { if (error) peer.terminate(); });
     };
@@ -57,6 +58,14 @@ function serve(reader, key) {
           if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ jsonrpc: '2.0', method: 'mess.changed', params }),
             error => { if (error) peer.terminate(); });
         };
+        return;
+      }
+      if (message.method === 'mess.mail') {
+        if (!mail || mailInFlight >= 4) return send(message.id, failure(503));
+        mailInFlight++;
+        try { send(message.id, { result: await mail(message.params?.action, message.params?.input) }); }
+        catch (error) { send(message.id, failure(error.status ?? 503)); }
+        finally { mailInFlight--; }
         return;
       }
       if (inFlight >= 8) return send(message.id, failure(503));
@@ -86,9 +95,12 @@ try {
   const reader = await openMatrixReader({ ...JSON.parse(await secret(join(config, 'matrix.json'))),
     token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json'),
     outboxFile: join(state, 'matrix-outbox.sqlite') });
+  let mail;
+  try { mail = createMail(JSON.parse(await secret(join(config, 'mail.json')))); }
+  catch (error) { if (error.code !== 'ENOENT') console.error('MESS mail configuration is unavailable.'); }
   await Promise.all([(async () => {
     while (!stopping) {
-      await serve(reader, key);
+      await serve(reader, key, mail);
       if (!stopping) await delay(1000);
     }
   })(), (async () => {

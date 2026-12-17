@@ -1,0 +1,4 @@
+{
+  "executable": "/absolute/path/to/himalaya",
+  "config": "/absolute/path/to/himalaya/config.toml"
+}

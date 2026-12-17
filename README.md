@@ -42,6 +42,34 @@ bounded pages as requested, not copied to a local archive. The home/bridge
 retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
 `REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
 
+### Mail through Himalaya
+
+For NOC **MESS → Mail**, add an optional mode-0600 `mail.json` in the same
+private MESS configuration directory:
+
+```json
+{"executable":"/absolute/path/to/himalaya","config":"/absolute/path/to/himalaya/config.toml"}
+```
+
+Use a Himalaya build with the v2 JSON CLI (`account list`, `envelope list`,
+`message read`, `message compose`, `message reply`, and `pimdir thread`;
+verified with v2.2.1). MESS discovers all accounts and mailboxes from that config;
+there is no allowlist, and no mail is copied into Matrix or a MESS database.
+It prefers `pimdir` when available and supports thread lookup and queueing on
+that backend. Other accounts are discoverable and browsable via the CLI but
+read-only in MESS. Missing or invalid mail configuration does not stop Matrix.
+
+Mail reads do not mark messages seen. The UI displays only plain text and
+loads another page or thread when requested. Queueing requires a single
+mailbox with the Sent role, and uses its native ID in the same operation as
+`--send`. The sender is the Himalaya account's configured From address, not its
+login address. Review confirms From, To, Cc, Bcc, subject and body. A review
+token is valid for at most 15 minutes in the same MESS process and can queue
+only once. If the outcome is unknown after a restart or timeout, check the
+Himalaya queue or Sent before starting again. Neverest still owns delivery and
+sync; **Refresh view** only rereads Himalaya. Move/delete, HTML rendering,
+attachments, and sender selection are not part of this release.
+
 ### Text sending (opt-in)
 
 Set `sendUser` in `matrix.json` to the exact Matrix user associated with
