@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { openOutbox } from './outbox.mjs';
-import { mediaBytes, mediaInfo, messageTypes, project, redacted, relation, validEvent, text, problem } from './rich-matrix.mjs';
+import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, relation, validEvent, text, problem } from './rich-matrix.mjs';
 
 const route = '/_matrix/client/v3';
 const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
@@ -202,11 +202,12 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     },
     // @relation(RF-SW-MESS-015, scope=range_end)
     // @relation(RF-SW-MESS-014, scope=range_start, role=Implementation)
-    async media(room, id) {
+    async media(room, id, index) {
+      if (index !== undefined && !inlineIndex(index)) throw problem(400, 'Invalid media part index.');
       if (downloads >= 4) throw problem(503, 'Media downloads are busy.');
       downloads++;
       try {
-        const attachment = mediaInfo(await fetchEvent(room, id));
+        const attachment = mediaInfo(await fetchEvent(room, id), index);
         if (!attachment?.ref) throw problem(404);
         const url = new URL(`/_matrix/client/v1/media/download/${attachment.ref.map(encodeURIComponent).join('/')}`, origin);
         const response = await request(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });

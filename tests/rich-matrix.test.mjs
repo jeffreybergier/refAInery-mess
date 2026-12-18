@@ -57,6 +57,34 @@ test('projects Matrix media and downloads only a visible room event, with bounde
   await assert.rejects(reader.media(id, eventId), { status: 503 });
 });
 
+test('projects ordered inline emoji and resolves only the indexed Matrix image from the event', async t => {
+  const image = '<img data-mx-emoticon src="mxc://matrix.test/abc" alt="&lt;Bear&gt;" />';
+  const content = { msgtype: 'm.text', body: 'A & <Bear> B <Bear>', format: 'org.matrix.custom.html',
+    formatted_body: `A &amp; ${image} B ${image}` };
+  let current = event(eventId, content), downloads = 0;
+  const reader = await fixture(t, url => {
+    if (url.pathname.endsWith('/event/%24root')) return Response.json(current);
+    assert.equal(url.pathname, '/_matrix/client/v1/media/download/matrix.test/abc');
+    downloads++;
+    return new Response('fixture', { headers: { 'Content-Type': 'image/png' } });
+  });
+  assert.deepEqual((await reader.event(id, eventId)).parts, [
+    { text: 'A & ' }, { emoji: '<Bear>', available: true }, { text: ' B ' }, { emoji: '<Bear>', available: true },
+  ]);
+  assert.equal((await reader.media(id, eventId, 3)).kind, 'sticker');
+  await assert.rejects(reader.media(id, eventId, 2), { status: 404 });
+  await assert.rejects(reader.media(id, eventId, 100), { status: 400 });
+  await assert.rejects(reader.media('!unrelated:matrix.test', eventId, 1), { status: 404 });
+  current = event(eventId, { ...content, formatted_body: image.replace('mxc://matrix.test/abc', 'https://external.test/a') });
+  assert.deepEqual((await reader.event(id, eventId)).parts, [{ emoji: '<Bear>', available: false }]);
+  await assert.rejects(reader.media(id, eventId, 0), { status: 404 });
+  current = event(eventId, { ...content, formatted_body: `<script>${image}</script>` });
+  assert.equal((await reader.event(id, eventId)).parts, undefined);
+  current = event(eventId, content, { unsigned: { redacted_because: {} } });
+  await assert.rejects(reader.media(id, eventId, 1), { status: 404 });
+  assert.equal(downloads, 1);
+});
+
 test('limits in-flight media retrievals and releases their slots', async t => {
   const gate = Promise.withResolvers();
   const reader = await fixture(t, async url => {

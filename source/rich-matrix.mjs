@@ -17,16 +17,66 @@ function revision(event) {
       content && typeof content === 'object' && !Array.isArray(content)) return content;
 }
 
+const inlineLimit = 64;
+export const inlineIndex = index => Number.isInteger(index) && index >= 0 && index < inlineLimit;
+const refFor = url => typeof url === 'string' && url.length <= 600 ?
+  /^mxc:\/\/((?:[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?(?:\.[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?)*|\[[a-fA-F\d:]+\])(?::\d{1,5})?)\/([a-zA-Z\d_-]{1,255})$/u.exec(url)?.slice(1) : undefined;
+const entities = new Map(Object.entries({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' }));
+const unescape = value => value.replace(/&(#x[\da-f]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);/giu, (raw, code) => {
+  if (!code.startsWith('#')) return entities.get(code) ?? raw;
+  const hex = code[1].toLowerCase() === 'x';
+  const point = Number.parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10);
+  return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff) ? String.fromCodePoint(point) : '\ufffd';
+});
+
+// Parse only the text, line breaks and image tags used by inline emotes. Unsupported
+// markup falls back to the event's plain body; no parsed HTML crosses the RPC boundary.
+function inlineParts(content) {
+  const html = content.formatted_body;
+  if (!['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) || content.format !== 'org.matrix.custom.html' ||
+      typeof html !== 'string' || html.length > 12000 || !html.includes('data-mx-emoticon')) return;
+  const tag = /([^<]+)|<br\s*\/?>|<img((?:\s+[a-z][a-z0-9-]*(?:\s*=\s*(?:"[^"<>]*"|'[^'<>]*'))?)*)\s*\/?>/iyu;
+  const attr = /\s+([a-z][a-z0-9-]*)(?:\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)'))?/giu;
+  const parts = [];
+  let pos = 0, hasEmoji = false;
+  while (pos < html.length) {
+    const token = tag.exec(html);
+    if (!token) return;
+    pos = tag.lastIndex;
+    if (token[2] === undefined) {
+      const value = token[1] === undefined ? '\n' : unescape(token[1]);
+      const last = parts.at(-1);
+      if (last?.text !== undefined) last.text += value;
+      else parts.push({ text: value });
+    } else {
+      const attrs = new Map();
+      for (const [, name, double, single] of token[2].matchAll(attr)) {
+        const key = name.toLowerCase();
+        if (attrs.has(key)) return;
+        attrs.set(key, unescape(double ?? single ?? ''));
+      }
+      if (!attrs.has('data-mx-emoticon')) return;
+      parts.push({ emoji: text(attrs.get('alt'), 180) || '[Emoji]', ref: refFor(attrs.get('src')) });
+      hasEmoji = true;
+    }
+    if (parts.length > inlineLimit) return;
+  }
+  if (hasEmoji) return parts;
+}
+
 // @relation(RF-SW-MESS-014, RF-SW-MESS-015, scope=range_start, role=Implementation)
-export function mediaInfo(event) {
+export function mediaInfo(event, index) {
   if (redacted(event) || Object.hasOwn(event, 'state_key') || relation(event)?.rel_type === 'm.replace') return;
   const content = revision(event) ?? event.content ?? {};
+  if (index !== undefined) {
+    const part = event.type === 'm.room.message' && inlineParts(content)?.[index];
+    if (part?.ref) return { kind: 'sticker', name: part.emoji, ref: part.ref };
+    return;
+  }
   const kind = event.type === 'm.sticker' ? 'sticker' : event.type === 'm.room.message' ? mediaKinds.get(content.msgtype) : undefined;
   if (!kind) return;
   const name = text(content.filename || content.body, 180) || labels[kind];
-  const match = !content.file && typeof content.url === 'string' && content.url.length <= 600 &&
-    /^mxc:\/\/((?:[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?(?:\.[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?)*|\[[a-fA-F\d:]+\])(?::\d{1,5})?)\/([a-zA-Z\d_-]{1,255})$/u.exec(content.url);
-  return { kind, name, ref: match ? match.slice(1) : null };
+  return { kind, name, ref: !content.file ? refFor(content.url) : undefined };
 }
 
 export function project(event, members) {
@@ -42,6 +92,10 @@ export function project(event, members) {
   result.text = attachment ? `[${labels[attachment.kind]}]` : ['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) ?
     text(content.body, 3000) : '[Unavailable message]';
   if (attachment) result.media = { kind: attachment.kind, name: attachment.name, available: !!attachment.ref };
+  else if (event.type === 'm.room.message') {
+    const parts = inlineParts(content);
+    if (parts) result.parts = parts.map(part => part.emoji ? { emoji: part.emoji, available: !!part.ref } : part);
+  }
   if (revised) result.edited = true;
   const replyTo = rel?.['m.in_reply_to']?.event_id;
   if (rel?.is_falling_back !== true && validEvent(replyTo)) result.replyTo = replyTo;
