@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { openLinePacks, artworkPayload, validateArtwork } from '../source/line-packs.mjs';
+import { openMatrixReader } from '../source/matrix.mjs';
+
+const room = '!private:matrix.test', url = 'https://store.line.me/emojishop/product/abcd1234';
+const user = '@user:matrix.test', bot = '@linebot:matrix.test';
+const meta = { display_name: 'Bears', usage: ['emoticon'], 'fi.mau.bridged_pack': { network: 'line', url } };
+
+test('imports only owned packs, saves a private state receipt and resolves only known Matrix assets', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-packs-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let imported = 0, visibility = 'invite';
+  const args = { file: join(dir, 'packs.json'), scope: 'session', user, bot,
+    async bridge(action, pack) {
+      if (action === 'list') return [meta, { ...meta, 'fi.mau.bridged_pack': { network: 'line', url: 'https://other.test/asset' } }];
+      assert.equal(action, 'import'); assert.equal(pack, url); imported++;
+      return { room_id: room, state_keys: ['line_abcd1234'] };
+    },
+    async query(path) {
+      if (path.endsWith('/joined_members')) return { joined: { [user]: {}, [bot]: {} } };
+      assert.ok(path.startsWith(`/rooms/${encodeURIComponent(room)}/state/`));
+      if (path.endsWith('/m.room.join_rules/')) return { join_rule: visibility };
+      if (path.endsWith('/m.room.create/')) return { type: 'm.space' };
+      assert.ok(path.endsWith('/m.room.image_pack/line_abcd1234'));
+      return { pack: meta, images: { bear: { url: 'mxc://matrix.test/bear', body: '<bear>' }, invalid: { url: 'https://other.test/file' } } };
+    },
+  };
+  const packs = await openLinePacks(args);
+  const { packs: owned } = await packs.list();
+  assert.deepEqual(owned, [{ id: 'emoji-abcd1234', name: 'Bears', kind: 'emoji', imported: false }]);
+  await assert.rejects(packs.import('emoji-unknown'), { status: 404 });
+  await packs.import(owned[0].id);
+  await packs.import(owned[0].id);
+  assert.equal(imported, 1);
+  const reopened = await openLinePacks(args);
+  assert.deepEqual((await reopened.assets(owned[0].id)).assets, [{ id: 'bear', name: '<bear>' }]);
+  assert.equal((await reopened.resolve(owned[0].id, 'bear', 'emoji')).url, 'mxc://matrix.test/bear');
+  await assert.rejects(reopened.resolve(owned[0].id, 'bear', 'sticker'), { status: 400 });
+  await assert.rejects(reopened.resolve(owned[0].id, 'invalid'), { status: 404 });
+  visibility = 'public';
+  await assert.rejects(reopened.assets(owned[0].id), { status: 403 });
+});
+
+test('rich send keeps text in order and only emits HTML escaped assets from the pack resolver', async () => {
+  const asset = { pack: 'emoji-abcd1234', asset: 'bear' };
+  const resolve = async (pack, id, kind) => {
+    assert.deepEqual([pack, id, kind], ['emoji-abcd1234', 'bear', 'emoji']);
+    return { name: '<bear>', url: 'mxc://matrix.test/bear' };
+  };
+  const artwork = validateArtwork([{ ...asset, at: 1 }], '< &\nB');
+  const payload = await artworkPayload('< &\nB', artwork, resolve);
+  assert.equal(payload.type, 'm.room.message');
+  assert.equal(payload.content.body, '<<bear> &\nB');
+  assert.equal(payload.content.formatted_body, '&lt;<img data-mx-emoticon src="mxc://matrix.test/bear" alt="&lt;bear&gt;" /> &amp;<br>B');
+  assert.throws(() => validateArtwork([{ ...asset, at: 1 }], '🐻'), { status: 400 });
+  assert.throws(() => validateArtwork([{ ...asset, at: 0, url: 'https://bad.test/a' }], 'A'), { status: 400 });
+  const sticker = await artworkPayload('', validateArtwork([{ pack: 'sticker-123', asset: 'bear' }], ''), async () =>
+    ({ name: 'Bear', url: 'mxc://matrix.test/bear' }));
+  assert.equal(sticker.type, 'm.sticker');
+  assert.equal(sticker.content.url, 'mxc://matrix.test/bear');
+});
+
+test('Matrix sends exactly one rich payload to the trusted LINE room, never to a lookalike', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-artwork-send-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const line = '!line:matrix.test', fake = '!fake:matrix.test';
+  const sticker = { display_name: 'Stamps', usage: ['sticker'], 'fi.mau.bridged_pack': { network: 'line', url: 'https://store.line.me/stickershop/product/12' } };
+  const sends = [];
+  const bridge = sender => ({ state: { events: [{ type: 'm.bridge', state_key: 'line', sender,
+    content: { protocol: { id: 'line' }, channel: { id: 'target' } } }] } });
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18000', token: 'private', sendUser: user, sendText: true,
+    stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'outbox.db'), packsFile: join(dir, 'packs.json'),
+    linePacks: { bot }, sources: [{ provider: 'line', account: 'primary', protocol: 'line' }],
+    packBridge: async (action, url) => action === 'list' ? [sticker, meta] : { room_id: room, state_keys: [url.endsWith('/12') ? 'line_12' : 'line_abcd1234'] },
+    async fetch(url, options) {
+      const path = decodeURIComponent(url.pathname);
+      if (path.endsWith('/whoami')) return Response.json({ user_id: user });
+      if (path.endsWith('/sync')) return Response.json({ next_batch: '1', rooms: { join: { [line]: bridge(bot), [fake]: bridge(user) } } });
+      if (options.method === 'PUT') {
+        sends.push([path, JSON.parse(options.body)]);
+        return Response.json({ event_id: '$sent' });
+      }
+      assert.ok(path.includes(`/rooms/${room}/`));
+      if (path.endsWith('/joined_members')) return Response.json({ joined: { [user]: {}, [bot]: {} } });
+      if (path.endsWith('/m.room.create/')) return Response.json({ type: 'm.space' });
+      if (path.endsWith('/m.room.join_rules/')) return Response.json({ join_rule: 'invite' });
+      return Response.json({ pack: path.endsWith('/line_12') ? sticker : meta,
+        images: { bear: { url: 'mxc://matrix.test/bear', body: 'Bear' } } });
+    },
+  });
+  t.after(() => reader.close());
+  await reader.sync();
+  const list = await reader.pack('list', { id: line });
+  assert.equal(list.packs.length, 2);
+  await assert.rejects(reader.pack('list', { id: fake }), { status: 403 });
+  await reader.pack('import', { id: line, pack: 'sticker-12' });
+  await reader.pack('import', { id: line, pack: 'emoji-abcd1234' });
+  const request = { id: line, text: '', operationId: `${Date.now()}-${randomUUID()}`, artwork: [{ pack: 'sticker-12', asset: 'bear' }] };
+  assert.equal((await reader.send(request)).status, 'matrix-accepted');
+  await reader.send(request);
+  await assert.rejects(reader.send({ ...request, artwork: [{ pack: 'sticker-12', asset: 'other' }] }), { status: 409 });
+  const emoji = { ...request, text: 'before after', operationId: `${Date.now()}-${randomUUID()}`,
+    artwork: [{ pack: 'emoji-abcd1234', asset: 'bear', at: 7 }] };
+  await assert.rejects(reader.send({ ...emoji, id: fake }), { status: 403 });
+  assert.equal((await reader.send(emoji)).status, 'matrix-accepted');
+  assert.equal(sends.length, 2);
+  assert.match(sends[0][0], /\/rooms\/!line:matrix.test\/send\/m.sticker\//u);
+  assert.equal(sends[0][1].url, 'mxc://matrix.test/bear');
+  assert.match(sends[1][0], /\/rooms\/!line:matrix.test\/send\/m.room.message\//u);
+  assert.equal(sends[1][1].body, 'before Bearafter');
+  assert.match(sends[1][1].formatted_body, /^before <img data-mx-emoticon .*\/>after$/u);
+});

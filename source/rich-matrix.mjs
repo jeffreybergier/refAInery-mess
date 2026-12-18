@@ -19,7 +19,7 @@ function revision(event) {
 
 const inlineLimit = 64;
 export const inlineIndex = index => Number.isInteger(index) && index >= 0 && index < inlineLimit;
-const refFor = url => typeof url === 'string' && url.length <= 600 ?
+export const refFor = url => typeof url === 'string' && url.length <= 600 ?
   /^mxc:\/\/((?:[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?(?:\.[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?)*|\[[a-fA-F\d:]+\])(?::\d{1,5})?)\/([a-zA-Z\d_-]{1,255})$/u.exec(url)?.slice(1) : undefined;
 const entities = new Map(Object.entries({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' }));
 const unescape = value => value.replace(/&(#x[\da-f]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);/giu, (raw, code) => {

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { openOutbox } from './outbox.mjs';
-import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, relation, validEvent, text, problem } from './rich-matrix.mjs';
+import { artworkPayload, linePackBridge, openLinePacks } from './line-packs.mjs';
+import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, refFor, relation, validEvent, text, problem } from './rich-matrix.mjs';
 
 const route = '/_matrix/client/v3';
 const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
@@ -13,7 +14,7 @@ const userId = /^@[^\s:]+:[^\s]+$/u;
 const visible = room => !!room && !room.space;
 
 export async function openMatrixReader({ base, token, sources = [], stateFile, outboxFile, sendUser, sendText = false,
-  fetch: request = globalThis.fetch }) {
+  linePacks, packsFile, packBridge, fetch: request = globalThis.fetch }) {
   const origin = new URL(base);
   if (origin.origin !== base || origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1') {
     throw new Error('Expected a private IPv4 loopback Matrix origin.');
@@ -23,7 +24,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         typeof source[key] === 'string' && source[key].length > 0 && source[key].length <= 256))) {
     throw new Error('Invalid Matrix reader configuration.');
   }
-  const scope = createHash('sha256').update(JSON.stringify([4, base, token, sources, sendUser, sendText])).digest('hex');
+  const scope = createHash('sha256').update(JSON.stringify([4, base, token, sources, sendUser, sendText, ...(linePacks ? [linePacks] : [])])).digest('hex');
   // A protocol shared by several configured accounts is not enough to label a room.
   const labels = new Map();
   for (const source of sources) labels.set(source.protocol, labels.has(source.protocol) ? null : source);
@@ -58,6 +59,10 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     return !!outbox && visible(room) && available && Date.now() - snapshot.updatedAt < 30_000 && !room.encrypted;
   }
 
+  const isLine = room => {
+    const bridges = values(room?.bridges);
+    return bridges.length === 1 && !!linePacks && bridges[0].sender === linePacks.bot && labels.get(bridges[0].protocol)?.provider === 'line';
+  };
   // @relation(RF-SW-MESS-018, scope=line, role=Implementation)
   function view(id, room) {
     if (!visible(room)) return null;
@@ -65,20 +70,32 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const bridge = bridges.length === 1 ? bridges[0] : null;
     const label = labels.get(bridge?.protocol);
     return { id, provider: label?.provider ?? 'matrix', account: label?.account ?? 'primary', sendText: canSend(room),
+      ...(packs && isLine(room) ? { sendArtwork: canSend(room) } : {}),
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
   }
 
-  let outbox;
+  let outbox, packs;
+  if (linePacks && !sendText) throw new Error('LINE packs require a verified Matrix send account.');
   if (sendText) {
     if (typeof sendUser !== 'string' || !userId.test(sendUser) || !outboxFile ||
         (await query('/account/whoami')).user_id !== sendUser) throw new Error('Matrix send identity is unverified.');
     const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
+    if (linePacks) {
+      if (typeof linePacks.bot !== 'string' || !userId.test(linePacks.bot) || linePacks.bot === sendUser) throw new Error('Invalid LINE bridge identity.');
+      packs = await openLinePacks({ file: packsFile, scope, user: sendUser, bot: linePacks.bot, query,
+        bridge: packBridge ?? linePackBridge(linePacks, sendUser, token) });
+    }
     outbox = openOutbox(outboxFile, {
       session, user: sendUser,
-      getTarget: id => canSend(snapshot.rooms[id]) ? { id } : null,
-      async dispatch(target, text, operationId) {
-        const event = await query(`/rooms/${encodeURIComponent(target.id)}/send/m.room.message/${operationId}`, {},
-          { method: 'PUT', body: { msgtype: 'm.text', body: text } });
+      getTarget: (id, selection) => canSend(snapshot.rooms[id]) && (!selection || (packs && isLine(snapshot.rooms[id]))) ? { id } : null,
+      async dispatch(target, text, operationId, selection) {
+        let payload;
+        try {
+          payload = await artworkPayload(text, selection, (...args) => packs.resolve(...args));
+          if (selection && (!canSend(snapshot.rooms[target.id]) || !isLine(snapshot.rooms[target.id]))) throw problem(403);
+        } catch (error) { error.definitelyRejected = true; throw error; }
+        const event = await query(`/rooms/${encodeURIComponent(target.id)}/send/${payload.type}/${operationId}`, {},
+          { method: 'PUT', body: payload.content });
         return event?.event_id;
       },
     });
@@ -121,7 +138,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
             delete room.bridges[key];
             const protocol = content.protocol?.id;
             if (typeof protocol === 'string' && protocol.length > 0 && protocol.length <= 256 && text(content.channel?.id, 500)) {
-              room.bridges[key] = { protocol, title: text(content.channel.displayname, 200),
+              room.bridges[key] = { protocol, ...(linePacks && { sender: event.sender }), title: text(content.channel.displayname, 200),
                 kind: ['direct', 'group'].includes(content.channel.type) ? content.channel.type : '' };
             }
           }
@@ -171,7 +188,37 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     return event;
   }
   let syncing, downloads = 0;
+  async function download(getAttachment, recheck = () => {}) {
+    if (downloads >= 4) throw problem(503, 'Media downloads are busy.');
+    downloads++;
+    try {
+      const attachment = await getAttachment();
+      if (!attachment?.ref) throw problem(404);
+      const url = new URL(`/_matrix/client/v1/media/download/${attachment.ref.map(encodeURIComponent).join('/')}`, origin);
+      const response = await request(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
+      const data = await mediaBytes(response);
+      recheck();
+      return { data, kind: attachment.kind, mime: text(response.headers.get('content-type'), 120), name: attachment.name };
+    } catch (error) { throw error.status ? error : problem(503); }
+    finally { downloads--; }
+  }
+  function requirePacks(id) {
+    if (typeof id !== 'string' || !roomId.test(id) || !packs || !canSend(snapshot.rooms[id]) || !isLine(snapshot.rooms[id])) {
+      throw problem(403, 'LINE packs unavailable in this conversation.');
+    }
+  }
   return {
+    async pack(action, { id, pack, asset }) {
+      requirePacks(id);
+      if (action === 'list') return packs.list();
+      if (action === 'assets') return packs.assets(pack);
+      if (action === 'import') return packs.import(pack);
+      if (action === 'media') return download(async () => {
+        const { url, name } = await packs.resolve(pack, asset);
+        return { ref: refFor(url), kind: 'sticker', name };
+      }, () => requirePacks(id));
+      throw problem(400, 'Invalid LINE pack operation.');
+    },
     // @relation(RF-SW-MESS-015, scope=range_start, role=Implementation)
     async event(room, id) {
       const message = project(await fetchEvent(room, id));
@@ -204,18 +251,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     // @relation(RF-SW-MESS-014, scope=range_start, role=Implementation)
     async media(room, id, index) {
       if (index !== undefined && !inlineIndex(index)) throw problem(400, 'Invalid media part index.');
-      if (downloads >= 4) throw problem(503, 'Media downloads are busy.');
-      downloads++;
-      try {
-        const attachment = mediaInfo(await fetchEvent(room, id), index);
-        if (!attachment?.ref) throw problem(404);
-        const url = new URL(`/_matrix/client/v1/media/download/${attachment.ref.map(encodeURIComponent).join('/')}`, origin);
-        const response = await request(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
-        const data = await mediaBytes(response);
-        visibleRoom(room);
-        return { data, kind: attachment.kind, mime: text(response.headers.get('content-type'), 120), name: attachment.name };
-      } catch (error) { throw error.status ? error : problem(503); }
-      finally { downloads--; }
+      return download(async () => mediaInfo(await fetchEvent(room, id), index), () => visibleRoom(room));
     },
     // @relation(RF-SW-MESS-014, scope=range_end)
     close() { outbox?.close(); },

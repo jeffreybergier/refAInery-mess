@@ -1,5 +1,6 @@
 import { closeSync, lstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { validateArtwork } from './line-packs.mjs';
 
 const week = 7 * 24 * 60 * 60_000;
 const operation = /^([0-9]{13})-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -32,7 +33,7 @@ export function openOutbox(path, { session, user, getTarget, dispatch }) {
   const get = db.prepare('SELECT * FROM outbound WHERE operation=?');
   // Retain the old columns on disk so pending operations survive upgrading or rolling back.
   const append = db.prepare(`INSERT INTO outbound(operation,created,room,provider,account,bridge,text,session,status)
-    VALUES (?,?,?,'matrix','primary','',?,?,'pending')`);
+    VALUES (?,?,?,?,'primary','',?,?,'pending')`);
   const prune = db.prepare('DELETE FROM outbound WHERE created < ?');
   const count = db.prepare('SELECT count(*) AS total FROM outbound');
   const done = db.prepare(`UPDATE outbound SET status=?, event=COALESCE(?,event)
@@ -49,27 +50,30 @@ export function openOutbox(path, { session, user, getTarget, dispatch }) {
       if (!saved) throw fail(404, 'Send operation not found.');
       return result(saved);
     },
-    async send({ id, text, operationId } = {}) {
+    async send({ id, text, operationId, artwork } = {}) {
       const created = validateId(operationId);
-      if (typeof id !== 'string' || !room.test(id) || typeof text !== 'string' || !text.trim() || !text.isWellFormed() ||
-          Buffer.byteLength(text) > 3000) {
+      if (typeof id !== 'string' || !room.test(id) || typeof text !== 'string' || !text.isWellFormed() ||
+          Buffer.byteLength(text) > 3000 || (!text.trim() && artwork === undefined)) {
         throw fail(400, 'Invalid message or conversation.');
       }
+      const selection = validateArtwork(artwork, text);
+      const format = selection ? 'matrix-artwork' : 'matrix';
+      const intent = selection ? JSON.stringify([text, selection]) : text;
       const saved = get.get(operationId);
       if (saved) {
-        if (saved.text !== text || saved.room !== id) {
+        if (saved.text !== intent || saved.room !== id || (saved.provider === 'matrix-artwork') !== !!selection) {
           throw fail(409, 'Send operation already has a different intent.');
         }
         return result(saved);
       }
-      const target = getTarget(id);
+      const target = getTarget(id, selection);
       if (!target) throw fail(403, 'This conversation is not currently enabled for sending.');
       prune.run(Date.now() - week);
       if (count.get().total >= 10000) throw fail(503, 'MESS send ledger is full.');
-      append.run(operationId, created, id, text, session);
+      append.run(operationId, created, id, format, intent, session);
       let status = 'unknown', event = null;
       try {
-        const answer = await dispatch(target, text, operationId);
+        const answer = await dispatch(target, text, operationId, selection);
         if (validEvent(answer)) { status = 'matrix-accepted'; event = answer; }
       } catch (error) { if (error.definitelyRejected) status = 'failed'; }
       // The Matrix sync echo may already have advanced this pending operation.
@@ -80,7 +84,7 @@ export function openOutbox(path, { session, user, getTarget, dispatch }) {
     observe(roomId, events) {
       for (const evt of events) {
         const operationId = evt.unsigned?.transaction_id;
-        if (evt.type !== 'm.room.message' || evt.sender !== user || !validEvent(evt.event_id) ||
+        if (!['m.room.message', 'm.sticker'].includes(evt.type) || evt.sender !== user || !validEvent(evt.event_id) ||
             typeof operationId !== 'string' || !operation.test(operationId)) continue;
         echo.run(evt.event_id, operationId, roomId, session, evt.event_id);
       }

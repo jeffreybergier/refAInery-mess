@@ -35,12 +35,33 @@ Use a dedicated account on the intended Synapse. MESS accepts every room
 invitation Synapse presents to that account and lists joined rooms other than
 spaces. Optional `sources` map a room's `m.bridge` protocol to a display label;
 missing or ambiguous metadata yields a generic Matrix label. Labels and
-metadata authors do not control joining, viewing, or sending. MESS does not
+metadata authors do not control joining, viewing, or plain-text sending. MESS does not
 send read receipts. The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
 bounded pages as requested, not copied to a local archive. The home/bridge
 retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
 `REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
+
+### Owned LINE sticker and emoji packs
+
+For an existing Matrix account with `sendText: true`, `sendUser` verified by
+Synapse, and the LINE protocol mapped in `sources`, add this optional object to
+`matrix.json` (use the actual appservice container, port and Matrix bot ID):
+
+```json
+{"linePacks":{"container":"refainery-matrix-history-line","port":29322,"bot":"@linebot:matrix.example"}}
+```
+
+The LINE appservice must listen on **pod loopback only** with authenticated
+Matrix-token provisioning enabled. Do not publish its provisioning port.
+MESS runs a bounded `podman exec` call to the configured container and never
+passes the Matrix token via a command-line argument. Imported pack assets are
+read from the bridge's Matrix image-pack state only if the room is an
+invite-only Space joined by the verified account and the configured bot.
+The local receipt contains Matrix state references, not image bytes. The picker
+is available only in sendable rooms whose LINE bridge metadata comes from the
+configured bot. Importing a pack does not send a chat message; composing or
+choosing artwork still requires an explicit **Send**.
 
 ### Mail through Himalaya
 
