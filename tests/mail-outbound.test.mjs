@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { statSync } from 'node:fs';
 import { createMail } from '../source/mail.mjs';
 
@@ -9,13 +10,16 @@ const account = 'other', mailbox = 'archive/2026', id = '-original';
 const from = { email: 'me@example.test', name: null };
 const addresses = value => value ? value.split(',').map(email => ({ email })) : [];
 const draft = { to: 'alice@example.test', cc: '', bcc: 'blind@example.test', subject: 'Exact', body: 'Forward me anything' };
-function fixture({ queued = true, queueRows = {}, hasSent = true } = {}) {
+function fixture({ queued = true, queueRows = {}, hasSent = true, mailboxError, attachmentDirectory } = {}) {
   const calls = [];
   const mail = createMail({}, async (args, input) => {
     calls.push({ args, input });
     const option = name => args.find(x => x.startsWith(`--${name}=`))?.split(/=(.*)/s)[1];
     if (args[0] === 'account') return { accounts: [{ name: 'direct', backends: ['imap'] }, { name: account, backends: ['pimdir'] }] };
-    if (args[0] === 'mailbox' || args[1] === 'mailbox') return { mailboxes: [...(hasSent ? [{ id: 'full/sent', name: 'Sent', role: 'sent' }] : []), { id: mailbox, name: 'Archive' }] };
+    if (args[0] === 'mailbox' || args[1] === 'mailbox') {
+      if (mailboxError) throw mailboxError;
+      return { mailboxes: [...(hasSent ? [{ id: 'full/sent', name: 'Sent', role: 'sent' }] : []), { id: mailbox, name: 'Archive' }] };
+    }
     if (args[0] === 'pimdir' && args[1] === 'queue') return { actions: queueRows.actions ?? [], parked: queueRows.parked ?? [], refused: queueRows.refused ?? [], errors: queueRows.errors ?? [] };
     if (args[1] === 'read') return { id, headers: { from: [from] }, text: 'plain', html: '<img src=bad>' };
     if (args.includes('--send')) {
@@ -31,7 +35,7 @@ function fixture({ queued = true, queueRows = {}, hasSent = true } = {}) {
       attachments: [{ filename: 'source.bin', size: 3, mime: 'application/octet-stream' }, ...echoed] };
     return { from, to: addresses(option('to') ?? 'alice@example.test'), cc: addresses(option('cc') ?? ''), bcc: addresses(option('bcc') ?? ''),
       subject: option('subject') ?? 'Re: Exact', body: input || '\n> original', attachments: echoed };
-  });
+  }, { attachmentDirectory });
   return { mail, calls };
 }
 
@@ -111,18 +115,42 @@ test('the outbox lists pending, unconfirmed, parked and refused rows read-only',
 });
 
 // @relation(RF-SW-MAIL-008, scope=line, role=Test)
-test('outbound attachments are staged privately, reviewed, sent, then cleaned up', async () => {
+test('outbound attachments are staged privately in the configured runtime directory, then cleaned up', async t => {
+  const attachmentDirectory = await mkdtemp(join(tmpdir(), 'mess-test-runtime-'));
+  t.after(() => rm(attachmentDirectory, { recursive: true, force: true }));
   const data = Buffer.alloc(120, 1).toString('base64');
-  const { mail, calls } = fixture();
+  const { mail, calls } = fixture({ attachmentDirectory });
   const { token, preview } = await mail('review', {
     account, ...draft, attachments: [{ name: 'notes.txt', mime: 'text/plain', data }],
   });
   assert.deepEqual(preview.attachments, [{ name: 'notes.txt', mime: null, size: 120 }]);
   const attachPath = calls.map(x => x.args.find(arg => arg.startsWith('--attach='))?.slice('--attach='.length)).find(Boolean);
-  assert.ok(attachPath && attachPath.startsWith('/') && attachPath.endsWith('/notes.txt'));
+  assert.ok(attachPath && attachPath.endsWith('/notes.txt'));
+  assert.equal(dirname(dirname(attachPath)), attachmentDirectory);
+  assert.equal((await stat(dirname(attachPath))).mode & 0o777, 0o700);
+  assert.equal((await stat(attachPath)).mode & 0o777, 0o600);
   const outcome = await mail('queue', { token });
   assert.equal(outcome.status, 'queued');
   await assert.rejects(readFile(attachPath), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(attachmentDirectory), []);
+});
+
+// @relation(RF-SW-MAIL-008, scope=line, role=Test)
+test('a failed Sent mailbox lookup leaves no staged attachments', async t => {
+  const attachmentDirectory = await mkdtemp(join(tmpdir(), 'mess-test-runtime-'));
+  const oldTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = attachmentDirectory;
+  t.after(async () => {
+    if (oldTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = oldTmpdir;
+    await rm(attachmentDirectory, { recursive: true, force: true });
+  });
+  const mailboxError = new Error('fixture: Sent folder lookup failed');
+  const { mail } = fixture({ mailboxError, attachmentDirectory });
+  await assert.rejects(mail('review', { account, ...draft,
+    attachments: [{ name: 'notes.txt', data: Buffer.from('fixture').toString('base64') }],
+  }), mailboxError);
+  assert.deepEqual(await readdir(attachmentDirectory), []);
 });
 
 // @relation(RF-SW-MAIL-008, scope=line, role=Test)

@@ -66,7 +66,7 @@ function form(p) {
 // @relation(RF-SW-MAIL-008, scope=line, role=Implementation)
 // Outbound attachments are validated and written to a private temp directory;
 // the directory is deleted when the send completes or the review expires.
-async function writeAttachments(p) {
+async function writeAttachments(p, directory) {
   if (p.attachments === undefined || p.attachments === null) return { paths: [], cleanup: async () => {} };
   if (!Array.isArray(p.attachments)) throw fail(400);
   if (p.attachments.length > maxAttachments) throw fail(400);
@@ -85,22 +85,23 @@ async function writeAttachments(p) {
     parts.push({ name, mime: part.mime ?? null, size: bytes.length, data: bytes, i });
   }
   if (!parts.length) return { paths: [], cleanup: async () => {} };
-  const dir = await mkdtemp(join(tmpdir(), 'mess-mail-')).catch(() => { throw fail(503); });
-  for (const part of parts) {
-    try {
+  if (!pathOK(directory)) throw fail(503);
+  const dir = await mkdtemp(join(directory, 'mess-mail-')).catch(() => { throw fail(503); });
+  const cleanup = () => rm(dir, { recursive: true, force: true }).catch(() => {});
+  try {
+    for (const part of parts) {
       part.path = join(dir, part.name);
       await writeFile(part.path, part.data, { mode: 0o600 });
-    } catch {
-      void rm(dir, { recursive: true, force: true }).catch(() => {});
-      throw fail(503);
     }
+  } catch {
+    await cleanup();
+    throw fail(503);
   }
-  return { paths: parts.map(part => part.path),
-    cleanup: async () => { try { await rm(dir, { recursive: true, force: true }); } catch {} } };
+  return { paths: parts.map(part => part.path), cleanup };
 }
 
 // @relation(RF-SW-MAIL-001, scope=line, role=Implementation)
-export function createMail(settings, run = cli(settings)) {
+export function createMail(settings, run = cli(settings), { attachmentDirectory = tmpdir() } = {}) {
   const drafts = new Map();
   const prune = () => {
     const now = Date.now();
@@ -195,34 +196,37 @@ export function createMail(settings, run = cli(settings)) {
     }
     base.push('--signature=');
     const composed = form(p);
-    const { paths: attachPaths, cleanup: cleanupAttachments } = await writeAttachments(p);
-    for (const path of attachPaths) base.push(opt('attach', path));
-    const sent = (await mailboxes()).filter(row => row.role === 'sent' && valid(row.id));
-    if (sent.length !== 1) { await cleanupAttachments(); throw fail(409); }
-    const explicit = [opt('to', composed.to), ...(composed.cc ? [opt('cc', composed.cc)] : []),
-      ...(composed.bcc ? [opt('bcc', composed.bcc)] : []), opt('subject', composed.subject)];
-    if (p.reply) explicit.push('--posting-style=none');
-    let preview;
+    const { paths: attachPaths, cleanup: cleanupAttachments } = await writeAttachments(p, attachmentDirectory);
+    let retained = false;
     try {
-      preview = template(await run([...base, ...explicit, ...sourceArgs], composed.body));
-    } catch (error) { await cleanupAttachments(); throw error; }
-    if (!email(preview.from?.email) || !preview.to.length || ![...preview.to, ...preview.cc, ...preview.bcc].every(row => email(row.email))) {
-      await cleanupAttachments();
-      throw fail(409);
+      for (const path of attachPaths) base.push(opt('attach', path));
+      const sent = (await mailboxes()).filter(row => row.role === 'sent' && valid(row.id));
+      if (sent.length !== 1) throw fail(409);
+      const explicit = [opt('to', composed.to), ...(composed.cc ? [opt('cc', composed.cc)] : []),
+        ...(composed.bcc ? [opt('bcc', composed.bcc)] : []), opt('subject', composed.subject)];
+      if (p.reply) explicit.push('--posting-style=none');
+      const preview = template(await run([...base, ...explicit, ...sourceArgs], composed.body));
+      if (!email(preview.from?.email) || !preview.to.length || ![...preview.to, ...preview.cc, ...preview.bcc].every(row => email(row.email))) {
+        throw fail(409);
+      }
+      // Use only the reviewed, canonical addresses. Reply without --all derives no Cc.
+      const recipients = ['to', 'cc', 'bcc'].filter(key => preview[key].length)
+        .map(key => opt(key, preview[key].map(row => row.email).join(',')));
+      prune();
+      if (drafts.size >= 100) throw fail(503);
+      const token = randomUUID();
+      const args = [...base, opt('from', preview.from.email), ...recipients, opt('subject', preview.subject),
+        ...(p.reply ? ['--posting-style=none'] : []), '--send', opt('save', sent[0].id), ...sourceArgs];
+      const item = { until: Date.now() + ttl, args, body: preview.body, subject: preview.subject, scope,
+        cleanup: cleanupAttachments };
+      setTimeout(() => { drafts.delete(token); void item.cleanup?.(); }, ttl).unref();
+      drafts.set(token, item);
+      retained = true;
+      return { token, preview: { ...preview, from: { email: preview.from.email } } };
+    } finally {
+      // A successful review hands ownership to the queue/expiry paths.
+      if (!retained) await cleanupAttachments();
     }
-    // Use only the reviewed, canonical addresses. Reply without --all derives no Cc.
-    const recipients = ['to', 'cc', 'bcc'].filter(key => preview[key].length)
-      .map(key => opt(key, preview[key].map(row => row.email).join(',')));
-    prune();
-    if (drafts.size >= 100) { await cleanupAttachments(); throw fail(503); }
-    const token = randomUUID();
-    const args = [...base, opt('from', preview.from.email), ...recipients, opt('subject', preview.subject),
-      ...(p.reply ? ['--posting-style=none'] : []), '--send', opt('save', sent[0].id), ...sourceArgs];
-    const item = { until: Date.now() + ttl, args, body: preview.body, subject: preview.subject, scope,
-      cleanup: cleanupAttachments };
-    drafts.set(token, item);
-    setTimeout(() => { drafts.delete(token); void item.cleanup?.(); }, ttl).unref();
-    return { token, preview: { ...preview, from: { email: preview.from.email } } };
   };
 }
 

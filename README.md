@@ -49,7 +49,7 @@ Synapse, and the LINE protocol mapped in `sources`, add this optional object to
 `matrix.json` (use the actual appservice container, port and Matrix bot ID):
 
 ```json
-{"linePacks":{"container":"refainery-matrix-history-line","port":29322,"bot":"@linebot:matrix.example"}}
+{"linePacks":{"container":"example-line-bridge","port":12345,"bot":"@linebot:matrix.example"}}
 ```
 
 The LINE appservice must listen on **pod loopback only** with authenticated
@@ -119,11 +119,26 @@ never claims to have been saved to a mailbox. New mail, replies and forwards
 share the same explicit review step; a forward quotes the source body and
 carries its attachments through the configured send path. Outbound attachments
 are bounded (three files, 2 MiB each), validated before the review step, kept in
-a private temporary directory, and deleted once the send completes. Attachment
-bytes are never sent to the browser: only names and sizes appear in the preview.
+a private temporary directory, and deleted if review fails, the review expires,
+or the send completes. Attachment bytes are never sent back to the browser in
+review responses: only names and sizes appear in the preview.
 Non-pimdir accounts are read-only and labeled as such; sending and threading
 are visibly disabled. Alias selection or additional sending backends are out
 of scope until such accounts are part of the intended daily workflow.
+
+For a systemd-managed MESS process, configure one runtime directory so staging
+is also removed when the unit stops or restarts, even if MESS is interrupted:
+
+```ini
+[Service]
+RuntimeDirectory=refainery-mess
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+```
+
+MESS uses the systemd-provided `RUNTIME_DIRECTORY` for staging. When running
+standalone without it, MESS uses the OS temporary directory; an abrupt exit can
+leave staging files there.
 
 ### Text sending (opt-in)
 

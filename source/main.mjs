@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { mkdir, open, lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { openMatrixReader } from './matrix.mjs';
@@ -97,8 +97,15 @@ try {
     token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json'), packsFile: join(state, 'line-packs.json'),
     outboxFile: join(state, 'matrix-outbox.sqlite') });
   let mail;
-  try { mail = createMail(JSON.parse(await secret(join(config, 'mail.json')))); }
-  catch (error) { if (error.code !== 'ENOENT') console.error('MESS mail configuration is unavailable.'); }
+  try {
+    const settings = JSON.parse(await secret(join(config, 'mail.json')));
+    const attachmentDirectory = env.RUNTIME_DIRECTORY || undefined;
+    if (attachmentDirectory !== undefined) {
+      if (!isAbsolute(attachmentDirectory)) throw new Error('Invalid MESS runtime directory.');
+      await privateDirectory(attachmentDirectory);
+    }
+    mail = createMail(settings, undefined, { attachmentDirectory });
+  } catch (error) { if (error.code !== 'ENOENT') console.error('MESS mail configuration is unavailable.'); }
   await Promise.all([(async () => {
     while (!stopping) {
       await serve(reader, key, mail);
