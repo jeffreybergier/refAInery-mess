@@ -70,6 +70,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const bridge = bridges.length === 1 ? bridges[0] : null;
     const label = labels.get(bridge?.protocol);
     return { id, provider: label?.provider ?? 'matrix', account: label?.account ?? 'primary', sendText: canSend(room),
+      historyRevision: room.historyRevision ?? 0,
       ...(packs && isLine(room) ? { sendArtwork: canSend(room) } : {}),
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
   }
@@ -145,7 +146,12 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         }
         rooms[id] = room;
         if ((visible(snapshot.rooms[id]) || visible(room)) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
-        if (visible(room) && (joined.timeline?.limited || joined.timeline?.events?.some(event => changeTypes.includes(event.type)))) changed.add(id);
+        if (visible(room) && (joined.timeline?.limited || joined.timeline?.events?.some(event => changeTypes.includes(event.type)))) {
+          // Persist with the sync token. A client can miss every live notification
+          // and still detect this room's changes without reading any message body.
+          room.historyRevision = Math.max(Date.now(), (room.historyRevision ?? 0) + 1);
+          changed.add(id);
+        }
         outbox?.observe(id, joined.timeline?.events ?? []);
       }
       const next = { scope, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };

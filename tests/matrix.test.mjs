@@ -30,8 +30,16 @@ test('read-only sync invalidates only visible rooms and does not expose event da
   assert.deepEqual(await reader.sync(), {});
   assert.equal(reader.list().conversations[0].sendText, false);
   assert.equal(await reader.sync(), null);
+  const original = reader.list().conversations[0].historyRevision;
   assert.deepEqual(await reader.sync(), { id: line });
+  const revision = reader.list().conversations[0].historyRevision;
+  assert.ok(Number.isSafeInteger(revision) && revision > original);
   assert.equal(await reader.sync(), null);
+  assert.equal(reader.list().conversations[0].historyRevision, revision);
+  assert.doesNotMatch(JSON.stringify(reader.list()), /private/);
+  const reopened = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture',
+    stateFile: join(dir, 'state.json'), sources: [source('line')] });
+  assert.equal(reopened.list().conversations[0].historyRevision, revision);
 });
 
 test('Matrix discovery, restart, attribution, leave and paginated read-only history', async t => {
