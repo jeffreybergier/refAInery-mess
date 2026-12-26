@@ -91,7 +91,11 @@ export function project(event, members) {
   const attachment = mediaInfo(event);
   result.text = attachment ? `[${labels[attachment.kind]}]` : ['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) ?
     text(content.body, 3000) : '[Unavailable message]';
-  if (attachment) result.media = { kind: attachment.kind, name: attachment.name, available: !!attachment.ref };
+  if (attachment) {
+    result.media = { kind: attachment.kind, name: attachment.name, available: !!attachment.ref };
+    if (attachment.kind === 'image' && content.filename && content.body !== content.filename)
+      result.text = text(content.body, 3000) || result.text;
+  }
   else if (event.type === 'm.room.message') {
     const parts = inlineParts(content);
     if (parts) result.parts = parts.map(part => part.emoji ? { emoji: part.emoji, available: !!part.ref } : part);

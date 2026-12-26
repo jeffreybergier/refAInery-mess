@@ -101,6 +101,7 @@ test('joins any invitation, retries a rate limit, and ignores knocks and withdra
   const joined = [];
   const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state.json'),
     sources: [], fetch: async (url, options) => {
+      if (url.pathname.endsWith('/whoami')) return Response.json({ user_id: '@reader:matrix.test' });
       if (options.method === 'POST') {
         const id = decodeURIComponent(url.pathname.split('/').at(-1));
         joined.push(id);
@@ -132,6 +133,10 @@ test('sending uses the selected joined Matrix room regardless of label, and Syna
     stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'send.db'),
     sources: [source('line')], fetch: async (url, options) => {
       if (url.pathname.endsWith('/account/whoami')) return Response.json({ user_id: user });
+      if (url.pathname.endsWith('/messages')) return Response.json({
+        state: [user, '@other:test'].map(state_key => ({ type: 'm.room.member', state_key, content: { displayname: 'Same' } })),
+        chunk: [user, '@other:test'].map((sender, i) => ({ sender, event_id: `$msg${i}`, type: 'm.room.message',
+          origin_server_ts: 123 + i, content: { msgtype: 'm.text', body: 'hi' } })) });
       if (options.method === 'PUT') {
         writes.push([url.pathname, JSON.parse(options.body)]);
         if (decodeURIComponent(url.pathname).includes(other)) return Response.json({}, { status: 403 });
@@ -147,6 +152,7 @@ test('sending uses the selected joined Matrix room regardless of label, and Syna
   await reader.sync();
   assert.equal(reader.list().conversations.find(row => row.id === line).sendText, true);
   const id = () => `${Date.now()}-${randomUUID()}`;
+  assert.deepEqual((await reader.history(line)).messages.map(m => [m.sender, m.fromMe]), [['Same', false], ['Same', true]]);
   const operationId = id(), text = 'line one\n二行目 👍';
   const intent = { text, provider: 'matrix', account: 'primary' };
   const result = await reader.send({ ...intent, operationId, id: line });

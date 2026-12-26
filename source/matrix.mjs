@@ -75,11 +75,23 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
   }
 
-  let outbox, packs;
+  let outbox, packs, identity;
+  function messageFor(event, members) {
+    const message = project(event, members);
+    if (message && identity) message.fromMe = event.sender === identity;
+    return message;
+  }
+  if (!sendText) {
+    // Read-only tokens can still own messages. Missing identity must not
+    // prevent reading cached rooms or grant any write capability.
+    const account = await query('/account/whoami').catch(() => null);
+    if (typeof account?.user_id === 'string' && userId.test(account.user_id)) identity = account.user_id;
+  }
   if (linePacks && !sendText) throw new Error('LINE packs require a verified Matrix send account.');
   if (sendText) {
     if (typeof sendUser !== 'string' || !userId.test(sendUser) || !outboxFile ||
         (await query('/account/whoami')).user_id !== sendUser) throw new Error('Matrix send identity is unverified.');
+    identity = sendUser;
     const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
     if (linePacks) {
       if (typeof linePacks.bot !== 'string' || !userId.test(linePacks.bot) || linePacks.bot === sendUser) throw new Error('Invalid LINE bridge identity.');
@@ -227,7 +239,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     },
     // @relation(RF-SW-MESS-015, scope=range_start, role=Implementation)
     async event(room, id) {
-      const message = project(await fetchEvent(room, id));
+      const message = messageFor(await fetchEvent(room, id));
       if (!message) throw problem(404);
       return message;
     },
@@ -244,7 +256,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         if (!child || !validEvent(child.event_id) || redacted(child) || relation(child)?.rel_type !== type ||
             relation(child).event_id !== id || (child.room_id && child.room_id !== room)) continue;
         if (kind === 'thread') {
-          const message = project(child);
+          const message = messageFor(child);
           if (message) items.set(message.id, message);
         } else if (child.type === 'm.reaction' && !Object.hasOwn(child, 'state_key') &&
             typeof child.sender === 'string' && child.sender.length <= 255 && typeof relation(child).key === 'string' && relation(child).key.length <= 255) {
@@ -289,7 +301,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         .map(event => [event.state_key, text(event.content?.displayname, 200)]));
       const messages = new Map();
       for (const event of reply.chunk.slice(0, 30)) {
-        const message = event && (!event.room_id || event.room_id === id) && project(event, members);
+        const message = event && (!event.room_id || event.room_id === id) && messageFor(event, members);
         if (message && !messages.has(message.id)) messages.set(message.id, message);
       }
       return { messages: [...messages.values()].reverse(), next: cursorOK(reply.end) && reply.end !== from ? reply.end : null,

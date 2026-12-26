@@ -9,7 +9,7 @@ const id = '!room:matrix.test', eventId = '$root', sender = '@a:matrix.test';
 const event = (event_id, content, extra = {}) => ({ type: 'm.room.message', event_id, sender, origin_server_ts: 42, content, ...extra });
 const types = ['m.image', 'm.video', 'm.audio', 'm.file', 'm.sticker'];
 const media = (msgtype, extra = {}) => ({ msgtype, body: 'attachment', url: 'mxc://matrix.test/abc', ...extra });
-async function fixture(t, respond) {
+async function fixture(t, respond, account) {
   const dir = await mkdtemp(join(tmpdir(), 'rich-mess-'));
   t.after(() => rm(dir, { force: true, recursive: true }));
   let sync = 0;
@@ -18,6 +18,7 @@ async function fixture(t, respond) {
       assert.equal(url.origin, 'http://127.0.0.1:18018');
       assert.equal(options.headers.Authorization, 'Bearer private');
       assert.equal(options.redirect, 'error');
+      if (url.pathname.endsWith('/whoami')) return Response.json({ user_id: account });
       if (!url.pathname.endsWith('/sync')) return respond(url, options);
       assert.ok(JSON.parse(url.searchParams.get('filter')).room.timeline.types.includes('m.room.redaction'));
       return Response.json({ next_batch: `sync-${++sync}`, rooms: { join: { [id]: sync === 1 ? { state: { events: [
@@ -27,6 +28,16 @@ async function fixture(t, respond) {
   await reader.sync();
   return reader;
 }
+
+test('read-only accounts identify their own photos and preserve captions', async t => {
+  const reader = await fixture(t, url => {
+    return Response.json(event(eventId, media('m.image', { filename: 'cat.png', body: 'Our cat' })));
+  }, sender);
+  const photo = await reader.event(id, eventId);
+  assert.equal(photo.fromMe, true);
+  assert.equal(photo.text, 'Our cat');
+  assert.equal(photo.media.name, 'cat.png');
+});
 
 // @relation(RF-SWT-MESS-014, scope=range_start, role=Test)
 test('projects Matrix media and downloads only a visible room event, with bounded bytes', async t => {
