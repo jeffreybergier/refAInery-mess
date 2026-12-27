@@ -71,6 +71,8 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const bridge = bridges.length === 1 ? bridges[0] : null;
     const label = labels.get(bridge?.protocol);
     return { id, provider: label?.provider ?? 'matrix', account: label?.account ?? 'primary', sendText: canSend(room),
+      // Display service only: preserve the provider/account on queued sends.
+      ...(bridge?.protocol === 'imessage-sms' ? { service: 'sms' } : {}),
       historyRevision: room.historyRevision ?? 0,
       ...(room.readEvent ? { readEvent: room.readEvent } : {}),
       ...(packs && isLine(room) ? { sendArtwork: canSend(room) } : {}),

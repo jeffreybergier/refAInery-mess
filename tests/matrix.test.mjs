@@ -47,6 +47,21 @@ test('only explicit Read advances both receipts and the synced marker for the ex
   assert.equal(writes.length,2);
 });
 
+test('SMS service comes from bridge metadata, not the title or routing provider', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-sms-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18008', token: 'fixture',
+    stateFile: join(dir, 'state'), sources: [source('imessage')], fetch: async () => Response.json({
+      next_batch: 'first', rooms: { join: {
+        [apple]: room(state('@apple:matrix.test', 'imessage-sms', 'A (iMessage)')),
+        [other]: room(state('@unknown:matrix.test', 'other', 'B (iMessage)')),
+      } },
+    }) });
+  await reader.sync();
+  assert.deepEqual(reader.list().conversations.map(r => [r.id, r.provider, r.service]),
+    [[apple, 'matrix', 'sms'], [other, 'matrix', undefined]]);
+});
+
 test('read-only sync invalidates only visible rooms and does not expose event data', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-live-sync-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
