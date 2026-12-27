@@ -1,3 +1,4 @@
+import { mailSync } from './mail-sync.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -109,7 +110,9 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
   };
   const discover = async () => (await run(['account', 'list'])).accounts.map(row => ({ name: row.name,
     default: row.default === true, local: row.backends.includes('pimdir') && !row.notBuilt?.includes('pimdir') }));
+  const sync = mailSync(run, discover, settings?.sync);
   return async function mail(action, p = {}) {
+    if (action === 'sync') return sync(p);
     if (action === 'accounts') return { accounts: await discover() };
     // @relation(RF-SW-MAIL-002, scope=line, role=Implementation)
     if (action === 'queue') {

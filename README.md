@@ -84,6 +84,10 @@ It prefers `pimdir` when available and supports thread lookup and queueing on
 that backend. Other accounts are discoverable and browsable via the CLI but
 read-only in MESS. Missing or invalid mail configuration does not stop Matrix.
 
+HELM uses the authenticated `GET /api/mess/mail/sync` projection for pimdir accounts. The optional `sync` field in `mail.json` defaults to `{"metadataMonths":null,"bodyMonths":24}`. `null` means all available mirrored history; integers 1–1200 are rolling UTC calendar months, and the body window cannot exceed the metadata window. For example, set `"sync":{"metadataMonths":24,"bodyMonths":6}` and restart MESS for the shorter policy. This never extends Neverest's coverage or triggers provider synchronization.
+
+A catalog request coalesces a complete Himalaya CLI envelope scan (cached in memory for two minutes). Clients send `since` with the last manifest revision, `page` for a changed 100-envelope page, or `bodies` for up to 16 comma-separated scoped content references. A stale reference requires a fresh catalog. Only complete listings replace the manifest. The scan is capped at 250,000 placements, responses at roughly 4 MiB, and missing or oversized bodies are retried later. The server rechecks envelopes rather than requiring a provider change log; clients resume by comparing persisted keys. Neither attachment bytes nor remote resources are fetched. Non-pimdir accounts retain manual browsing.
+
 The Mail page searches the selected mailbox by sender, subject or (for pimdir)
 indexed body text. It reports the history bounds and incomplete index coverage
 when available. The view is chosen by the message content type: plain text when a
