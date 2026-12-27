@@ -35,8 +35,12 @@ Use a dedicated account on the intended Synapse. MESS accepts every room
 invitation Synapse presents to that account and lists joined rooms other than
 spaces. Optional `sources` map a room's `m.bridge` protocol to a display label;
 missing or ambiguous metadata yields a generic Matrix label. Labels and
-metadata authors do not control joining, viewing, or plain-text sending. MESS does not
-send read receipts. The service stores the room index and sync cursor atomically
+metadata authors do not control joining, viewing, or plain-text sending. Joining,
+opening history and syncing never send read receipts. On a verified writable
+account, explicit `mess.read` posts `m.read`, `m.read.private` and `m.fully_read`
+together for the selected room event. This is public; bridge forwarding depends
+on the bridge. Room sync supplies `readEvent` from `m.fully_read`.
+The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
 bounded pages as requested, not copied to a local archive. The home/bridge
 retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and

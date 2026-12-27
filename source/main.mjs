@@ -78,6 +78,7 @@ function serve(reader, key, mail) {
         else if (message.method === 'mess.relations') send(message.id, { result: await reader.relations(p.id, p.event, p.kind, p.from) });
         else if (message.method === 'mess.media') send(message.id, { result: await reader.media(p.id, p.event, p.part) });
         else if (message.method === 'mess.packs') send(message.id, { result: await reader.pack(p.action, p) });
+        else if (message.method === 'mess.read') send(message.id, { result: await reader.markRead(p.id, p.event) });
         else if (message.method === 'mess.send') send(message.id, { result: await reader.send(p) });
         else if (message.method === 'mess.sendStatus') send(message.id, { result: reader.sendStatus(p.operationId) });
         else send(message.id, failure(404));

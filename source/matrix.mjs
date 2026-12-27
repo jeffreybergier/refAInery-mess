@@ -32,7 +32,8 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   let snapshot = empty(), available = false;
   try {
     const saved = JSON.parse(await readFile(stateFile, 'utf8'));
-    if (saved.scope === scope && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
+    // A cursor from the old filter would omit pre-existing read markers.
+    if (saved.scope === scope && saved.includesReadMarkers && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
   async function query(path, params, { timeout = 4000, method = 'GET', body, prefix = route } = {}) {
@@ -71,6 +72,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const label = labels.get(bridge?.protocol);
     return { id, provider: label?.provider ?? 'matrix', account: label?.account ?? 'primary', sendText: canSend(room),
       historyRevision: room.historyRevision ?? 0,
+      ...(room.readEvent ? { readEvent: room.readEvent } : {}),
       ...(packs && isLine(room) ? { sendArtwork: canSend(room) } : {}),
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
   }
@@ -118,7 +120,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   const changeTypes = [...messageTypes, 'm.reaction', 'm.room.redaction'];
   const timelineTypes = [...stateTypes, ...changeTypes];
   const filter = JSON.stringify({ presence: { types: [] }, account_data: { types: [] }, room: {
-    account_data: { types: [] }, ephemeral: { types: [] }, state: { types: stateTypes },
+    account_data: { types: ['m.fully_read'] }, ephemeral: { types: [] }, state: { types: stateTypes },
     timeline: { types: timelineTypes, limit: 30 },
   } });
   async function update() {
@@ -141,6 +143,9 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         if (!roomId.test(id)) continue;
         delete invites[id];
         const room = rooms[id] ?? { bridges: {} };
+        for (const item of joined.account_data?.events ?? []) {
+          if (item.type === 'm.fully_read' && validEvent(item.content?.event_id)) room.readEvent = item.content.event_id;
+        }
         for (const event of [...(joined.state?.events ?? []), ...(joined.timeline?.events ?? [])]) {
           const content = event.content ?? {};
           if (event.type === 'm.room.name' && event.state_key === '') room.title = text(content.name, 200);
@@ -166,7 +171,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         }
         outbox?.observe(id, joined.timeline?.events ?? []);
       }
-      const next = { scope, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
+      const next = { scope, includesReadMarkers: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;
       try {
         await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: 'wx', flush: true });
@@ -226,6 +231,16 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     }
   }
   return {
+    async markRead(id, event) {
+      const path = visibleRoom(id);
+      if (!canSend(snapshot.rooms[id])) throw problem(403, 'Receipts unavailable.');
+      const target = await fetchEvent(id, event);
+      if (!messageTypes.includes(target.type) || !canSend(snapshot.rooms[id])) throw problem(403, 'Receipts unavailable.');
+      // One explicit action. Neither opening history nor syncing emits receipts.
+      await query(`${path}/read_markers`, {}, { method: 'POST',
+        body: { 'm.read': event, 'm.read.private': event, 'm.fully_read': event } });
+      return { id, event };
+    },
     async pack(action, { id, pack, asset }) {
       requirePacks(id);
       if (action === 'list') return packs.list();

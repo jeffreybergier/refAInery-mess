@@ -15,6 +15,38 @@ const room = events => ({ state: { events } });
 const space = { type: 'm.room.create', state_key: '', content: { type: 'm.space' } };
 const line = '!line:matrix.test', apple = '!apple:matrix.test', other = '!unknown:matrix.test';
 
+test('only explicit Read advances both receipts and the synced marker for the exact room event', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-receipts-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const writes = [], event = '$first', sendUser = '@me:matrix.test';
+  let failure = false;
+  const reader = await openMatrixReader({ base:'http://127.0.0.1:18008', token:'fixture', sendText:true, sendUser,
+    stateFile:join(dir,'state'), outboxFile:join(dir,'outbox'), fetch:async (url, init) => {
+      if (url.pathname.endsWith('/whoami')) return Response.json({user_id:sendUser});
+      if (url.pathname.endsWith('/sync')) {
+        assert.ok(JSON.parse(url.searchParams.get('filter')).room.account_data.types.includes('m.fully_read'));
+        const events = writes.length ? [{type:'m.fully_read', content:{event_id:event}}] : [];
+        return Response.json({next_batch:'ok', rooms:{join:{[line]:{account_data:{events}}}}});
+      }
+      if (url.pathname.includes('/event/')) return Response.json({event_id:event,room_id:line,type:'m.room.message'});
+      writes.push([init.method,url.pathname,JSON.parse(init.body)]);
+      return Response.json({}, {status:failure ? 503 : 200});
+    }});
+  t.after(() => reader.close());
+  await reader.sync();
+  await assert.rejects(reader.markRead(other,event));
+  await assert.rejects(reader.markRead(line,'$different'));
+  assert.equal(writes.length,0);
+  assert.deepEqual(await reader.markRead(line,event),{id:line,event});
+  assert.deepEqual(writes,[['POST',`/_matrix/client/v3/rooms/${encodeURIComponent(line)}/read_markers`,
+    {'m.read':event,'m.read.private':event,'m.fully_read':event}]]);
+  await reader.sync();
+  assert.equal(reader.list().conversations[0].readEvent,event);
+  failure = true;
+  await assert.rejects(reader.markRead(line,event));
+  assert.equal(writes.length,2);
+});
+
 test('read-only sync invalidates only visible rooms and does not expose event data', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-live-sync-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -29,6 +61,7 @@ test('read-only sync invalidates only visible rooms and does not expose event da
     } });
   assert.deepEqual(await reader.sync(), {});
   assert.equal(reader.list().conversations[0].sendText, false);
+  await assert.rejects(reader.markRead(line,'$first'),{status:403});
   assert.equal(await reader.sync(), null);
   const original = reader.list().conversations[0].historyRevision;
   assert.deepEqual(await reader.sync(), { id: line });
