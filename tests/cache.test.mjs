@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, stat, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,6 +125,31 @@ test('watch decoder rejects unknown event kinds, reactions and wrong-chat data',
     assert.throws(() => decode(row), { code: 'invalid-output' });
   }
   assert.throws(() => decode({ chat_id: 8 }), { code: 'conversation-mismatch' });
+});
+
+// @relation(RF-SW-TEST-MESS-DOC-005, scope=line, role=Test)
+test('warm iMessage cache projects legacy plain offline without changing identity or checkpoint', async t => {
+  const sources = JSON.parse(await readFile(new URL('../../refAInery-spec/fixtures/document-read/sources.json', import.meta.url)));
+  const {options, decode, reader, chat} = await setup(t);
+  let cache = openRecentCache(options);
+  const original = decode({text:sources.chat.plain});
+  const committed = cache.ingestEvents([original],0);
+  cache.close();
+  cache = openRecentCache(options);
+  try {
+    const [offline] = cache.listRecent({format:'doc-v1'});
+    assert.equal(offline.nativeGuid, original.message.nativeGuid);
+    assert.equal(offline.stale, true);
+    assert.deepEqual(offline.document, sources.literal.exactDocument);
+    assert.deepEqual(cache.status(), committed);
+    assert.equal((await reader.readHistory(chat, {limit:1,format:'doc-v1'}))[0].document.profile, 'rf-md-1');
+    assert.throws(()=>openRecentCache({...options,source:'other'}), {code:'source-reset-required'});
+    cache.ingestEvents([decode({type:'unsent',unsent_at:unsent,text:'discard me'})],committed.revision);
+    const [removed] = cache.listRecent({format:'doc-v1'});
+    assert.equal(removed.document.markdown,'[Removed message]');
+    assert.deepEqual(removed.attachments,[]);
+    assert.equal(cache.searchText('literal',{format:'doc-v1'}).length,0);
+  } finally { cache.close(); }
 });
 
 test('cache requires a private directory and regular, private cache file', async t => {

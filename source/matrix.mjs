@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { openOutbox } from './outbox.mjs';
 import { artworkPayload, linePackBridge, openLinePacks } from './line-packs.mjs';
-import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, refFor, relation, validEvent, text, problem } from './rich-matrix.mjs';
+import { bounded, docFormat, documentPage, nonReady, selectors } from './document-wire.mjs';
+import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, refFor, relation, staleEdit, validEvent, text, problem } from './rich-matrix.mjs';
 
 const route = '/_matrix/client/v3';
 const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
@@ -86,9 +87,16 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   }
 
   let outbox, packs, identity;
-  function messageFor(event, members) {
-    const message = project(event, members);
-    if (message && identity) message.fromMe = event.sender === identity;
+  function knownRedaction(room, event) {
+    const withdrawn = snapshot.rooms[room]?.redactions;
+    if (withdrawn?.includes(event.event_id)) return {...event, unsigned:{...event.unsigned, redacted_because:{}}};
+    const edit = event.unsigned?.['m.relations']?.['m.replace'];
+    if (withdrawn?.includes(edit?.event_id) && !redacted(edit)) return {...event, [staleEdit]:true};
+    return event;
+  }
+  function messageFor(event, members, options) {
+    const message = project(event, members, options);
+    if (message?.id && identity) message.fromMe = event.sender === identity;
     return message;
   }
   if (!sendText) {
@@ -169,6 +177,10 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         }
         for (const event of [...(joined.state?.events ?? []), ...(joined.timeline?.events ?? [])]) {
           const content = event.content ?? {};
+          if (event.type === 'm.room.redaction' && (!event.room_id || event.room_id === id)) {
+            const target = validEvent(content.redacts) ? content.redacts : event.redacts;
+            if (validEvent(target)) room.redactions = [...new Set([...(room.redactions ?? []),target])].slice(-256);
+          }
           if (event.type === 'm.room.name' && event.state_key === '') room.title = text(content.name, 200);
           if (event.type === 'm.room.create' && event.state_key === '') room.space = content.type === 'm.space';
           if (event.type === 'm.room.encryption' && event.state_key === '') room.encrypted = true;
@@ -229,7 +241,13 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const event = await query(`${path}/event/${encodeURIComponent(id)}`);
     visibleRoom(room);
     if (event?.event_id !== id || (event.room_id && event.room_id !== room)) throw problem(404);
-    return event;
+    return knownRedaction(room, event);
+  }
+  const slots = messages => messages.flatMap(message => [message, ...(message.parts ?? [])]);
+  function unavailable(error) {
+    if ([401,403].includes(error.matrixStatus)) throw problem(error.matrixStatus);
+    if (error.status !== 503) throw error;
+    return nonReady('unavailable');
   }
   let syncing, downloads = 0;
   async function download(getAttachment, recheck = () => {}) {
@@ -274,38 +292,63 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       throw problem(400, 'Invalid LINE pack operation.');
     },
     // @relation(RF-SW-MESS-015, scope=range_start, role=Implementation)
-    async event(room, id) {
-      const message = messageFor(await fetchEvent(room, id));
+    async event(room, id, input = {}) {
+      const options = selectors(input, ['revision','offset','part']);
+      let event;
+      try { event = await fetchEvent(room, id); }
+      catch (error) {
+        if (options.format !== docFormat || !snapshot.updatedAt) throw error;
+        visibleRoom(room);
+        return {document:documentPage(unavailable(error), options)};
+      }
+      const message = messageFor(event, undefined, options);
       if (!message) throw problem(404);
-      return message;
+      return options.format === docFormat ? bounded(message, message.id ? slots([message]) : []) : message;
     },
-    async relations(room, id, kind, from) {
+    async relations(room, id, kind, from, input = {}) {
+      const documents = selectors(input).format === docFormat;
       if (!validEvent(id) || !['reactions', 'thread'].includes(kind) || (from !== undefined && !cursorOK(from))) throw problem(400);
       const path = visibleRoom(room);
       const type = kind === 'reactions' ? 'm.annotation' : 'm.thread';
-      const result = await query(`${path}/relations/${encodeURIComponent(id)}/${type}`, { limit: '30', ...(from ? { from } : {}) },
-        { prefix: '/_matrix/client/v1' });
+      let result;
+      try { result = await query(`${path}/relations/${encodeURIComponent(id)}/${type}`, { limit: '30', ...(from ? { from } : {}) },
+        { prefix: '/_matrix/client/v1' }); }
+      catch (error) {
+        if (!documents) throw error;
+        visibleRoom(room);
+        return {items:[], next:null, document:unavailable(error)};
+      }
       visibleRoom(room);
       if (!Array.isArray(result?.chunk)) throw problem(503);
       const items = new Map();
       for (const child of result.chunk.slice(0, 30)) {
-        if (!child || !validEvent(child.event_id) || redacted(child) || relation(child)?.rel_type !== type ||
+        if (!child || !validEvent(child.event_id) || relation(child)?.rel_type !== type ||
             relation(child).event_id !== id || (child.room_id && child.room_id !== room)) continue;
+        const current = knownRedaction(room,child);
+        if (redacted(current) && !(documents && kind === 'thread')) continue;
         if (kind === 'thread') {
-          const message = messageFor(child);
+          const message = messageFor(current, undefined, input);
           if (message) items.set(message.id, message);
         } else if (child.type === 'm.reaction' && !Object.hasOwn(child, 'state_key') &&
             typeof child.sender === 'string' && child.sender.length <= 255 && typeof relation(child).key === 'string' && relation(child).key.length <= 255) {
           items.set(child.event_id, { id: child.event_id, sender: child.sender, key: relation(child).key });
         }
       }
-      return { items: [...items.values()], next: cursorOK(result.next_batch) && from !== result.next_batch ? result.next_batch : null };
+      const response = { items:[...items.values()], next:cursorOK(result.next_batch) && from !== result.next_batch ? result.next_batch : null };
+      return documents ? bounded(response, slots(response.items)) : response;
     },
     // @relation(RF-SW-MESS-015, scope=range_end)
     // @relation(RF-SW-MESS-014, scope=range_start, role=Implementation)
     async media(room, id, index) {
       if (index !== undefined && !inlineIndex(index)) throw problem(400, 'Invalid media part index.');
-      return download(async () => mediaInfo(await fetchEvent(room, id), index), () => visibleRoom(room));
+      let version;
+      return download(async () => {
+        version = snapshot.rooms[room]?.historyRevision;
+        return mediaInfo(await fetchEvent(room, id), index);
+      }, () => {
+        visibleRoom(room);
+        if (snapshot.rooms[room].historyRevision !== version || snapshot.rooms[room].redactions?.includes(id)) throw problem(404);
+      });
     },
     // @relation(RF-SW-MESS-014, scope=range_end)
     close() { outbox?.close(); },
@@ -326,22 +369,30 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       const conversations = page.slice(0, 100);
       return { conversations, next: page.length > 100 ? conversations.at(-1).id : null, stale: !available, updatedAt: snapshot.updatedAt };
     },
-    async history(id, from) {
+    async history(id, from, input = {}) {
+      const documents = selectors(input).format === docFormat;
       if (typeof id !== 'string' || !roomId.test(id) || (from !== undefined && !cursorOK(from))) throw problem(400, 'Invalid history request.');
       const path = visibleRoom(id);
-      const reply = await query(`${path}/messages`, { dir: 'b', limit: '30',
-        filter: JSON.stringify({ lazy_load_members: true, types: messageTypes }), ...(from ? { from } : {}) });
+      let reply;
+      try { reply = await query(`${path}/messages`, { dir: 'b', limit: '30',
+        filter: JSON.stringify({ lazy_load_members: true, types: messageTypes }), ...(from ? { from } : {}) }); }
+      catch (error) {
+        if (!documents) throw error;
+        visibleRoom(id);
+        return {messages:[], next:null, coverage:'unavailable', document:unavailable(error)};
+      }
       visibleRoom(id);
       if (!Array.isArray(reply.chunk)) throw problem(503, 'Invalid Matrix history.');
       const members = new Map((reply.state ?? []).filter(event => event.type === 'm.room.member')
         .map(event => [event.state_key, text(event.content?.displayname, 200)]));
       const messages = new Map();
       for (const event of reply.chunk.slice(0, 30)) {
-        const message = event && (!event.room_id || event.room_id === id) && messageFor(event, members);
+        const message = event && (!event.room_id || event.room_id === id) && messageFor(knownRedaction(id,event), members, input);
         if (message && !messages.has(message.id)) messages.set(message.id, message);
       }
-      return { messages: [...messages.values()].reverse(), next: cursorOK(reply.end) && reply.end !== from ? reply.end : null,
-        coverage: 'partial' };
+      const response = { messages:[...messages.values()].reverse(), next:cursorOK(reply.end) && reply.end !== from ? reply.end : null,
+        coverage:'partial' };
+      return documents ? bounded(response, slots(response.messages)) : response;
     },
   };
 }

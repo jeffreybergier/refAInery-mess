@@ -4,7 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
-import { brief, discoverMailboxes, fail, opt, outboxMail, readMail, searchMail, triageMail, valid } from './mail-client.mjs';
+import { brief, discoverMailboxes, exactMail, fail, opt, outboxMail, readMail, searchMail, triageMail, valid } from './mail-client.mjs';
+import { htmlQuote, needsHtmlQuote } from './mail-document.mjs';
+import { mailThread } from './mail-thread.mjs';
 
 const field = (value, max) => value === '' || valid(value, max);
 const email = value => valid(value, 254) && /^[^\s@,<>";:()\\]+@[^\s@,<>";:()\\]+$/u.test(value);
@@ -38,7 +40,8 @@ function cli({ executable, config }) {
         if (code === 0 || (code === 3 && partial)) return resolve(result);
         const errorCode = result?.code ?? result?.error?.code;
         reject(fail(errorCode === 'body-pending' ? 409 : ['mailbox-not-found', 'message-not-found', 'attachment-not-found'].includes(errorCode) ? 404 :
-          ['search-unsupported', 'capability-missing'].includes(errorCode) ? 422 : errorCode === 'attachment-too-large' ? 413 : 503));
+          ['search-unsupported', 'capability-missing'].includes(errorCode) ? 422 :
+          ['attachment-too-large', 'message-too-complex'].includes(errorCode) ? 413 : 503));
       } catch { reject(fail(503)); }
     });
     child.stdin.end(input);
@@ -112,7 +115,9 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
     default: row.default === true, local: row.backends.includes('pimdir') && !row.notBuilt?.includes('pimdir') }));
   const sync = mailSync(run, discover, settings?.sync);
   return async function mail(action, p = {}) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) throw fail(400);
     if (action === 'sync') return sync(p);
+    if (!['read','thread','content','attachment'].includes(action) && p.format !== undefined) throw fail(400);
     if (action === 'accounts') return { accounts: await discover() };
     // @relation(RF-SW-MAIL-002, scope=line, role=Implementation)
     if (action === 'queue') {
@@ -168,9 +173,7 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
     if (action === 'mailboxes') return { mailboxes: await mailboxes() };
     if (action === 'thread') {
       if (!account.local || !valid(p.id)) throw fail(400);
-      const result = await run(['pimdir', 'thread', ...scope, '--', p.id]);
-      return { messages: result.hits.slice(0, 100).map(row => ({ ...brief(row),
-        mailbox: row.mailboxes?.[0] })), count: result.count ?? result.hits.length };
+      return mailThread(run, scope, p);
     }
     if (action === 'outbox') return outboxMail(run, scope, account.local);
     if (['list', 'read', 'search', 'content', 'attachment', 'flag', 'move'].includes(action)) {
@@ -190,15 +193,25 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
     const source = p.forward ?? p.reply;
     const mode = p.forward ? 'forward' : p.reply ? 'reply' : 'compose';
     // Attachments travel as absolute paths; the CLI reads them while building.
-    const base = ['message', mode, ...scope, ...replyArgs(source)];
+    const sourceScope = replyArgs(source);
+    const base = ['message', mode, ...scope, ...sourceScope];
     const sourceArgs = source ? ['--', source.id] : [];
+    // Himalaya supplies recipients, threading headers and source attachments.
+    // For HTML-only mail it cannot supply our readable quote; build the plain
+    // draft explicitly and do not let the review/send paths quote it again.
+    const readSource = () => exactMail(run, [...scope, ...sourceScope], source.id);
     if (action === 'draft') {
+      const sourceQuote = source ? htmlQuote(await readSource()) : null;
       if (p.all === true && p.reply) base.push('--all');
       base.push('--signature=');
-      return template(await run([...base, ...sourceArgs]));
+      if (sourceQuote !== null) base.push('--posting-style=none');
+      if (sourceQuote !== null && Buffer.byteLength(sourceQuote) > 10000) throw fail(413);
+      const draft = template(await run([...base, ...sourceArgs]));
+      return sourceQuote === null ? draft : {...draft, body:sourceQuote};
     }
     base.push('--signature=');
     const composed = form(p);
+    const noAutoQuote = mode === 'reply' || (mode === 'forward' && needsHtmlQuote(await readSource()));
     const { paths: attachPaths, cleanup: cleanupAttachments } = await writeAttachments(p, attachmentDirectory);
     let retained = false;
     try {
@@ -207,7 +220,7 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
       if (sent.length !== 1) throw fail(409);
       const explicit = [opt('to', composed.to), ...(composed.cc ? [opt('cc', composed.cc)] : []),
         ...(composed.bcc ? [opt('bcc', composed.bcc)] : []), opt('subject', composed.subject)];
-      if (p.reply) explicit.push('--posting-style=none');
+      if (noAutoQuote) explicit.push('--posting-style=none');
       const preview = template(await run([...base, ...explicit, ...sourceArgs], composed.body));
       if (!email(preview.from?.email) || !preview.to.length || ![...preview.to, ...preview.cc, ...preview.bcc].every(row => email(row.email))) {
         throw fail(409);
@@ -219,7 +232,7 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
       if (drafts.size >= 100) throw fail(503);
       const token = randomUUID();
       const args = [...base, opt('from', preview.from.email), ...recipients, opt('subject', preview.subject),
-        ...(p.reply ? ['--posting-style=none'] : []), '--send', opt('save', sent[0].id), ...sourceArgs];
+        ...(noAutoQuote ? ['--posting-style=none'] : []), '--send', opt('save', sent[0].id), ...sourceArgs];
       const item = { until: Date.now() + ttl, args, body: preview.body, subject: preview.subject, scope,
         cleanup: cleanupAttachments };
       setTimeout(() => { drafts.delete(token); void item.cleanup?.(); }, ttl).unref();

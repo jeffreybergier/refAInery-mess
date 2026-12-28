@@ -1,3 +1,7 @@
+import { canonical } from './document-text.mts';
+import { convertHtml } from './document-html.mts';
+import { documentPage, docFormat, nonReady, plainDocument, preview } from './document-wire.mjs';
+
 export const messageTypes = ['m.room.message', 'm.room.encrypted', 'm.sticker'];
 export const mediaLimit = 8 * 1024 * 1024;
 export const validEvent = id => typeof id === 'string' && /^\$[^\s/\x00-\x1f\x7f]{1,499}$/u.test(id);
@@ -7,6 +11,8 @@ export const text = (value, length) => typeof value === 'string' ? value.slice(0
 export const problem = (status, message = 'Matrix content unavailable.') => Object.assign(new Error(message), { status });
 export const relation = event => event.content?.['m.relates_to'];
 export const redacted = event => Boolean(event.unsigned?.redacted_because);
+// Private marker for an upstream response that still bundles a withdrawn edit.
+export const staleEdit = Symbol('stale-edit');
 
 function revision(event) {
   const edit = event.unsigned?.['m.relations']?.['m.replace'];
@@ -21,56 +27,26 @@ const inlineLimit = 64;
 export const inlineIndex = index => Number.isInteger(index) && index >= 0 && index < inlineLimit;
 export const refFor = url => typeof url === 'string' && url.length <= 600 ?
   /^mxc:\/\/((?:[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?(?:\.[a-zA-Z\d](?:[a-zA-Z\d-]*[a-zA-Z\d])?)*|\[[a-fA-F\d:]+\])(?::\d{1,5})?)\/([a-zA-Z\d_-]{1,255})$/u.exec(url)?.slice(1) : undefined;
-const entities = new Map(Object.entries({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' }));
-const unescape = value => value.replace(/&(#x[\da-f]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp);/giu, (raw, code) => {
-  if (!code.startsWith('#')) return entities.get(code) ?? raw;
-  const hex = code[1].toLowerCase() === 'x';
-  const point = Number.parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10);
-  return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff) ? String.fromCodePoint(point) : '\ufffd';
-});
-
-// Parse only the text, line breaks and image tags used by inline emotes. Unsupported
-// markup falls back to the event's plain body; no parsed HTML crosses the RPC boundary.
-function inlineParts(content) {
+const textual = content => ['m.text', 'm.emote', 'm.notice'].includes(content.msgtype);
+function replyTarget(event) {
+  const rel = relation(event), id = rel?.['m.in_reply_to']?.event_id;
+  return rel?.is_falling_back !== true && validEvent(id) && id !== event.event_id ? id : undefined;
+}
+function richContent(event, content, documents) {
   const html = content.formatted_body;
-  if (!['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) || content.format !== 'org.matrix.custom.html' ||
-      typeof html !== 'string' || html.length > 12000 || !html.includes('data-mx-emoticon')) return;
-  const tag = /([^<]+)|<br\s*\/?>|<img((?:\s+[a-z][a-z0-9-]*(?:\s*=\s*(?:"[^"<>]*"|'[^'<>]*'))?)*)\s*\/?>/iyu;
-  const attr = /\s+([a-z][a-z0-9-]*)(?:\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)'))?/giu;
-  const parts = [];
-  let pos = 0, hasEmoji = false;
-  while (pos < html.length) {
-    const token = tag.exec(html);
-    if (!token) return;
-    pos = tag.lastIndex;
-    if (token[2] === undefined) {
-      const value = token[1] === undefined ? '\n' : unescape(token[1]);
-      const last = parts.at(-1);
-      if (last?.text !== undefined) last.text += value;
-      else parts.push({ text: value });
-    } else {
-      const attrs = new Map();
-      for (const [, name, double, single] of token[2].matchAll(attr)) {
-        const key = name.toLowerCase();
-        if (attrs.has(key)) return;
-        attrs.set(key, unescape(double ?? single ?? ''));
-      }
-      if (!attrs.has('data-mx-emoticon')) return;
-      parts.push({ emoji: text(attrs.get('alt'), 180) || '[Emoji]', ref: refFor(attrs.get('src')) });
-      hasEmoji = true;
-    }
-    if (parts.length > inlineLimit) return;
-  }
-  if (hasEmoji) return parts;
+  if (event.type !== 'm.room.message' || content.format !== 'org.matrix.custom.html' || typeof html !== 'string' ||
+      (!documents && !/data-mx-emoticon/iu.test(html))) return;
+  return convertHtml(html, {chat:textual(content), omitReply:!!replyTarget(event)});
 }
 
 // @relation(RF-SW-MESS-014, RF-SW-MESS-015, scope=range_start, role=Implementation)
 export function mediaInfo(event, index) {
-  if (redacted(event) || Object.hasOwn(event, 'state_key') || relation(event)?.rel_type === 'm.replace') return;
+  if (redacted(event) || event[staleEdit] || Object.hasOwn(event, 'state_key') || relation(event)?.rel_type === 'm.replace') return;
   const content = revision(event) ?? event.content ?? {};
   if (index !== undefined) {
-    const part = event.type === 'm.room.message' && inlineParts(content)?.[index];
-    if (part?.ref) return { kind: 'sticker', name: part.emoji, ref: part.ref };
+    const part = richContent(event, content, false)?.parts?.[index];
+    const ref = refFor(part?.source);
+    if (ref) return { kind: 'sticker', name: part.emoji, ref };
     return;
   }
   const kind = event.type === 'm.sticker' ? 'sticker' : event.type === 'm.room.message' ? mediaKinds.get(content.msgtype) : undefined;
@@ -79,32 +55,54 @@ export function mediaInfo(event, index) {
   return { kind, name, ref: !content.file ? refFor(content.url) : undefined };
 }
 
-export function project(event, members) {
+// @relation(RF-SW-MESS-DOC-005, RF-SW-MESS-DOC-006, scope=line, role=Implementation)
+export function project(event, members, options = {}) {
   const id = event.event_id, rel = relation(event);
   if (!validEvent(id) || !Number.isFinite(event.origin_server_ts) || !messageTypes.includes(event.type) ||
       Object.hasOwn(event, 'state_key') || rel?.rel_type === 'm.replace') return;
+  const documents = options.format === docFormat;
   const result = { id, sender: members?.get(event.sender) || text(event.sender, 200) || 'Unknown sender', timestamp: event.origin_server_ts };
-  if (redacted(event)) return { ...result, text: '[Removed message]', redacted: true };
-  if (event.type === 'm.room.encrypted') return { ...result, text: '[Encrypted message]' };
-  const revised = revision(event);
-  const content = revised ?? event.content ?? {};
-  const attachment = mediaInfo(event);
-  result.text = attachment ? `[${labels[attachment.kind]}]` : ['m.text', 'm.emote', 'm.notice'].includes(content.msgtype) ?
-    text(content.body, 3000) : '[Unavailable message]';
-  if (attachment) {
-    result.media = { kind: attachment.kind, name: attachment.name, available: !!attachment.ref };
-    if (attachment.kind === 'image' && content.filename && content.body !== content.filename)
-      result.text = text(content.body, 3000) || result.text;
+  let source = nonReady('unavailable'), parts;
+  const replyTo = replyTarget(event);
+  if (documents || !redacted(event)) {
+    if (replyTo) result.replyTo = replyTo;
+    if (rel?.rel_type === 'm.thread' && validEvent(rel.event_id)) result.threadRoot = rel.event_id;
   }
-  else if (event.type === 'm.room.message') {
-    const parts = inlineParts(content);
-    if (parts) result.parts = parts.map(part => part.emoji ? { emoji: part.emoji, available: !!part.ref } : part);
+  if (redacted(event)) {
+    result.text = source = '[Removed message]';
+    result.redacted = true;
+    if (documents) result.parts = [];
+  } else if (event[staleEdit]) {
+    result.text = '[Message update pending]';
+    source = nonReady('pending');
+  } else if (event.type === 'm.room.encrypted') result.text = '[Encrypted message]';
+  else {
+    const revised = revision(event), content = revised ?? event.content ?? {}, attachment = mediaInfo(event);
+    if (revised) result.edited = true;
+    const caption = attachment && content.filename && content.body !== content.filename;
+    let body = (caption || !attachment && textual(content)) && typeof content.body === 'string' ? canonical(content.body) : undefined;
+    if (documents && replyTo) body = body?.replace(/^(?:>[^\n]*\n)+\n/u, '');
+    const rich = (textual(content) || caption) && richContent(event, content, documents);
+    const converted = rich?.state === 'ready' && (rich.markdown.trim() || rich.parts?.length || body === undefined);
+    source = converted ? rich.markdown : body !== undefined ? plainDocument(body) :
+      nonReady(rich?.state === 'oversized' ? 'oversized' : 'unavailable');
+    if (attachment) result.media = {kind:attachment.kind,name:attachment.name,available:!!attachment.ref};
+    result.text = body ?? (documents && rich?.quote || (attachment ? `[${labels[attachment.kind]}]` : '[Unavailable message]'));
+    parts = rich?.parts;
+    if (parts && !documents) result.parts = parts.map(part => part.emoji ?
+      {emoji:part.emoji,available:!!refFor(part.source)} : {text:text(part.legacy,3000)});
   }
-  if (revised) result.edited = true;
-  const replyTo = rel?.['m.in_reply_to']?.event_id;
-  if (rel?.is_falling_back !== true && validEvent(replyTo)) result.replyTo = replyTo;
-  if (rel?.rel_type === 'm.thread' && validEvent(rel.event_id)) result.threadRoot = rel.event_id;
-  return result;
+  if (!documents) { result.text = text(result.text,3000); return result; }
+  if (options.part !== undefined) {
+    const part = parts?.[options.part];
+    if (!part || part.markdown === undefined) throw problem(404);
+    return { document:documentPage(part.markdown, options) };
+  }
+  const document = documentPage(source, options);
+  if (options.revision !== undefined) return {document};
+  if (parts) result.parts = parts.map(part => part.emoji ?
+    {emoji:part.emoji,available:!!refFor(part.source)} : {document:documentPage(part.markdown)});
+  return { ...result, text:preview(result.text), document };
 }
 
 export async function mediaBytes(response) {

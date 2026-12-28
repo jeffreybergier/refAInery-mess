@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMail } from '../source/mail.mjs';
+import { responseLimit, jsonBytes } from '../source/document-wire.mjs';
 
-function fixture(sync) {
-  const rows = [new Date().toISOString(), '2000-01-01T00:00:00Z'].map((date,i) => ({id:String(i),date,subject:'Subject',flags:[]}));
+function fixture(sync, count = 2, read) {
+  const rows = Array.from({length:count}, (_,i) => ({id:String(i),
+    date:i === count-1 ? '2000-01-01T00:00:00Z' : new Date().toISOString(), subject:'Subject', flags:[]}));
   const requests = [];
   const mail = createMail({sync}, async args => {
     requests.push(args);
@@ -13,7 +15,7 @@ function fixture(sync) {
     assert(args.includes('--mailbox=A/B'));
     if (args[0]==='envelope') return {envelopes:rows,total:rows.length};
     assert.equal(args[0],'message');
-    return {id:args.at(-1),text:'body',html:'<b>body</b>',parts:[{data:'never'}]};
+    return read ? read(args.at(-1),rows) : {id:args.at(-1),text:'body',html:'<b>body</b>',parts:[{data:'never'}]};
   });
   return {mail,rows,requests};
 }
@@ -28,11 +30,55 @@ test('mail sync separates catalog, immutable metadata pages and scoped body batc
   assert(!requests.some(a=>a[0]==='message'));
   const {bodies}=await mail('sync',{bodies:messages.map(x=>x.ref).join(',')});
   assert.deepEqual(bodies.map(x=>x.text),['body','body']);
-  assert.equal(bodies[0].html,'<b>body</b>');
+  assert.equal(bodies[0].html,undefined);
   assert(!JSON.stringify(bodies).includes('never'));
   await assert.rejects(mail('sync',{page:'a'.repeat(64)}),{status:409});
   await assert.rejects(mail('sync',{bodies:'invalid'}),{status:400});
 });
+// @relation(RF-SW-MESS-DOC-002, scope=line, role=Test)
+test('doc-v1 keeps every ref in a JSON-bounded batch and rotates all unhinted current bodies',async()=>{
+  const payload = '\\'.repeat(70000), format = 'doc-v1';
+  const {mail} = fixture(undefined,21, id => ({id,text:payload}));
+  const manifest = await mail('sync',{format});
+  const legacy = await mail('sync');
+  const page = manifest.accounts[0].folders[0].pages[0].key;
+  const {messages} = await mail('sync',{format,page});
+  await assert.rejects(mail('sync',{format,page:legacy.accounts[0].folders[0].pages[0].key}),{status:409});
+  const refs = messages.slice(0,16).map(m=>m.ref);
+  const batch = await mail('sync',{format,bodies:refs.join(',')});
+  assert.ok(jsonBytes(batch) <= responseLimit);
+  assert.deepEqual(batch.bodies.map(b=>b.ref),refs);
+  assert.ok(batch.bodies.some(b=>b.document.markdown !== undefined));
+  assert.ok(batch.bodies.some(b=>b.document.markdown === undefined && b.document.state === 'ready'));
+  const seen = new Set(manifest.revalidate);
+  for (let i=0; i<3; i++) {
+    const response = await mail('sync',{format,since:manifest.revision});
+    assert.equal(response.unchanged,true);
+    assert.ok(response.revalidate.length<=8);
+    response.revalidate.forEach(ref=>seen.add(ref));
+  }
+  assert.deepEqual(seen,new Set(messages.filter(m=>m.hydrate).map(m=>m.ref)));
+});
+
+test('provider freshness evidence supersedes an old ref without changing the envelope id', async()=>{
+  let etag = 'v1';
+  const format = 'doc-v1', {mail,rows} = fixture(undefined,2,id=>({id,etag,text:etag}));
+  rows[0].etag = etag;
+  const first = await mail('sync',{format});
+  const target = async manifest => (await mail('sync',{format,page:manifest.accounts[0].folders[0].pages[0].key})).messages[0];
+  const old = await target(first);
+  assert.ok(!first.revalidate?.includes(old.ref));
+  assert.equal((await mail('sync',{format,bodies:old.ref})).bodies[0].document.markdown,'v1');
+  rows[0].etag = etag = 'v2';
+  await assert.rejects(mail('sync',{format,bodies:old.ref}),{status:409});
+  const second = await mail('sync',{format,since:first.revision});
+  const current = await target(second);
+  assert.equal(old.id,current.id);
+  assert.notEqual(old.ref,current.ref);
+  await assert.rejects(mail('sync',{format,bodies:old.ref}),{status:409});
+  assert.equal((await mail('sync',{format,bodies:current.ref})).bodies[0].document.markdown,'v2');
+});
+
 test('mail sync honors windows and rejects partial or duplicate scans',async()=>{
   const {mail}=fixture({bodyMonths:6,metadataMonths:24});
   assert.deepEqual((await mail('sync')).accounts[0].folders[0].pages.map(p=>p.archive),[false,true]);

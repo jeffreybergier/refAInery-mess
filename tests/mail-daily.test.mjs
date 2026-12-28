@@ -17,7 +17,7 @@ function fixture() {
       case 'pimdir search': return args.at(-1).includes('nothing') ? { hits: [], nextPage: null, coverage: { complete: true } } :
         { hits: [{ id: target.id, mailboxes: [target.mailbox] }, { id: 'elsewhere', mailboxes: ['other'] }], nextPage: 'opaque', coverage };
       case 'envelope search': return { envelopes: [{ id: 'remote-hit' }], nextPage: null };
-      case 'message read': return { text, html: '<img src="https://example.test/pixel">', flags: [{ iana: 'flagged' }], parts: [
+      case 'message read': return { id:args.at(-1), text, html: '<img src="https://example.test/pixel">', flags: [{ iana: 'flagged' }], parts: [
         { id: '1', role: 'body', mime: 'text/plain' }, { id: '2', role: 'attachment', mime: 'text/html', filename: 'doc.html', size: 3 },
         { id: '3', role: 'attachment', size: 99_000_000 },
       ] };
@@ -54,16 +54,17 @@ test('body search stays in scope, preserves cursor and reports incomplete covera
 });
 
 // @relation(RF-SW-MAIL-005, scope=line, role=Test)
-test('read paginates Unicode text, keeps HTML on demand, and downloads only bounded attachment parts', async () => {
+test('legacy read paginates Unicode plain text, rejects HTML retrieval, and downloads scoped attachments', async () => {
   const { mail, calls } = fixture();
   const message = await mail('read', target);
   assert.equal(message.text + (await mail('content', { ...target, format: 'text', offset: String(message.nextOffset) })).text, text);
   assert.ok(message.text.isWellFormed());
   assert.equal(message.html, undefined);
-  assert.equal(message.hasHtml, true);
+  assert.equal(message.hasHtml, undefined);
+  assert.equal(message.htmlOnly, undefined);
   assert.equal(message.flagged, true);
   assert.deepEqual(message.attachments.map(part => part.id), ['2', '3']);
-  assert.match((await mail('content', { ...target, format: 'html' })).html, /pixel/);
+  await assert.rejects(mail('content', { ...target, format: 'html' }), { status: 400 });
   await assert.rejects(mail('attachment', { ...target, part: '1' }), { status: 404 });
   await assert.rejects(mail('attachment', { ...target, part: '3' }), { status: 413 });
   assert.equal(calls.filter(args => args[0] === 'attachment').length, 0);

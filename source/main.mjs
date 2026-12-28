@@ -12,6 +12,11 @@ const config = env.REFAINERY_MESS_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join
 const state = env.REFAINERY_MESS_STATE_DIR || join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'refainery', 'mess');
 const port = Number(env.REFAINERY_NOC_MODULE_PORT ?? 8001);
 const uid = process.getuid();
+const chatReadKeys = {
+  'mess.history':['id','from','format'],
+  'mess.event':['id','event','format','part','revision','offset'],
+  'mess.relations':['id','event','kind','from','format'],
+};
 const startup = new AbortController();
 let stopping = false, socket;
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
@@ -74,10 +79,12 @@ function serve(reader, key, mail) {
       inFlight++;
       try {
         const p = message.params ?? {};
+        if (Object.hasOwn(chatReadKeys,message.method) && (typeof p !== 'object' || Array.isArray(p) ||
+            Object.keys(p).some(key=>!chatReadKeys[message.method].includes(key)))) return send(message.id,failure(400));
         if (message.method === 'mess.conversations') send(message.id, { result: reader.list(p.after) });
-        else if (message.method === 'mess.history') send(message.id, { result: await reader.history(p.id, p.from) });
-        else if (message.method === 'mess.event') send(message.id, { result: await reader.event(p.id, p.event) });
-        else if (message.method === 'mess.relations') send(message.id, { result: await reader.relations(p.id, p.event, p.kind, p.from) });
+        else if (message.method === 'mess.history') send(message.id, { result: await reader.history(p.id, p.from, p) });
+        else if (message.method === 'mess.event') send(message.id, { result: await reader.event(p.id, p.event, p) });
+        else if (message.method === 'mess.relations') send(message.id, { result: await reader.relations(p.id, p.event, p.kind, p.from, p) });
         else if (message.method === 'mess.media') send(message.id, { result: await reader.media(p.id, p.event, p.part) });
         else if (message.method === 'mess.packs') send(message.id, { result: await reader.pack(p.action, p) });
         else if (message.method === 'mess.read') send(message.id, { result: await reader.markRead(p.id, p.event) });

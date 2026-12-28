@@ -1,3 +1,6 @@
+import { bounded, docFormat, selectors } from './document-wire.mjs';
+import { missingBody, selectMail } from './mail-document.mjs';
+
 export const fail = status => Object.assign(new Error('Mail request unavailable.'), { status });
 export const valid = (value, max = 512) => typeof value === 'string' && value.length > 0 &&
   value.length <= max && value.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(value);
@@ -6,7 +9,7 @@ const hasFlag = (row, name) => row.flags?.some(flag => flag.iana === name) === t
 export const brief = row => ({ id: row.id, subject: row.subject, from: row.from, to: row.to,
   date: row.date, seen: hasFlag(row, 'seen'), flagged: hasFlag(row, 'flagged') });
 
-const textPage = 80000, maxHtml = 1024 * 1024, maxAttachment = 4 * 1024 * 1024;
+const textPage = 80000, maxAttachment = 4 * 1024 * 1024;
 const date = value => valid(value, 64) && Number.isFinite(Date.parse(value)) ? value : null;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const bounds = row => ({ since: date(row.since), until: date(row.until) });
@@ -65,16 +68,38 @@ function textChunk(value, offset = 0, limit = textPage) {
 }
 
 function attachments(row) {
-  return (row.parts ?? []).filter(part => ['attachment', 'inline'].includes(part.role) && valid(part.id, 80))
+  return (Array.isArray(row.parts) ? row.parts : []).filter(part => ['attachment', 'inline'].includes(part?.role) && valid(part.id, 80))
     .map(({ id, filename, mime, size }) => ({ id, name: valid(filename, 512) ? filename : 'Attachment',
       mime: valid(mime, 128) ? mime : null, size: Number.isSafeInteger(size) && size >= 0 ? size : null,
       tooLarge: size > maxAttachment }));
 }
 
-// @relation(RF-SW-MAIL-005, scope=line, role=Implementation)
+export async function exactMail(run, target, id) {
+  if (!valid(id)) throw fail(400);
+  const row = await run(['message', 'read', ...target, '--', id]);
+  if (row?.id !== id) throw fail(404);
+  return row;
+}
+
+// @relation(RF-SW-MAIL-005, RF-SW-MESS-DOC-002, RF-SW-MAIL-DOC-001, scope=line, role=Implementation)
 export async function readMail(run, target, action, p) {
   if (!valid(p.id)) throw fail(400);
-  const read = () => run(['message', 'read', ...target, '--', p.id]);
+  const read = () => exactMail(run, target, p.id);
+  if (action === 'content' && p.format === 'text' && p.revision === undefined && p.part === undefined &&
+      typeof p.offset === 'string' && /^\d{1,8}$/u.test(p.offset)) return textChunk((await read()).text, Number(p.offset), 256 * 1024);
+  if (action === 'attachment' && (p.format !== undefined || p.revision !== undefined || p.offset !== undefined)) throw fail(400);
+  const options = action === 'attachment' ? {} : selectors(p, action === 'content' ? ['revision','offset'] : []);
+  if (options.format === docFormat) {
+    if (Object.keys(p).some(key => !['id','account','mailbox','format', ...(action === 'content' ? ['revision','offset'] : [])].includes(key))) throw fail(400);
+    let row, document;
+    try { row = await read(); }
+    catch (error) { document = missingBody(error, options); }
+    document ??= selectMail(row, options).document;
+    if (action === 'content') return {document};
+    const result = { ...brief(row ?? {id:p.id}), to: row?.headers?.to ?? [], cc: row?.headers?.cc ?? [],
+      attachments: row ? attachments(row) : [], document };
+    return bounded(result, [result]);
+  }
   if (action === 'attachment') {
     if (!valid(p.part, 80)) throw fail(400);
     const part = attachments(await read()).find(row => row.id === p.part);
@@ -87,20 +112,11 @@ export async function readMail(run, target, action, p) {
     if (bytes.length !== result.size || bytes.toString('base64') !== result.data) throw fail(503);
     return { name: part.name, data: result.data };
   }
-  if (action === 'content') {
-    if (p.format === 'text' && typeof p.offset === 'string' && /^\d{1,8}$/u.test(p.offset)) {
-      return textChunk((await read()).text, Number(p.offset), 256 * 1024);
-    }
-    if (p.format !== 'html' || p.offset !== undefined) throw fail(400);
-    const { html } = await read();
-    if (typeof html !== 'string' || !html) throw fail(404);
-    if (Buffer.byteLength(html) > maxHtml) throw fail(413);
-    return { html };
-  }
+  if (action === 'content') throw fail(400);
   const row = await read();
   const chunk = textChunk(row.text);
   return { ...brief(row), to: row.headers?.to ?? [], cc: row.headers?.cc ?? [], ...chunk,
-    truncated: chunk.nextOffset !== null, hasHtml: Boolean(row.html), htmlOnly: !chunk.text && Boolean(row.html), attachments: attachments(row) };
+    truncated: chunk.nextOffset !== null, attachments: attachments(row) };
 }
 
 // @relation(RF-SW-MAIL-006, scope=line, role=Implementation)

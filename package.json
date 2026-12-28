@@ -8,9 +8,21 @@
   },
   "scripts": {
     "probe:imessage": "node source/probe-imessage.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "check": "tsc --noEmit"
   },
   "dependencies": {
+    "rehype-parse": "9.0.1",
+    "rehype-remark": "10.0.1",
+    "remark-gfm": "4.0.1",
+    "remark-stringify": "11.0.0",
+    "unified": "11.0.5",
     "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/hast": "3.0.4",
+    "@types/mdast": "4.0.4",
+    "@types/node": "22.19.0",
+    "typescript": "5.9.3"
   }
 }

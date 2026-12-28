@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
+import { bounded, docFormat, documentPage, plainDocument, preview, selectors } from './document-wire.mjs';
 
 const exec = promisify(execFile);
 const positiveId = value => Number.isSafeInteger(value) && value > 0;
@@ -65,6 +66,15 @@ async function readRows({ binary, sshHost, sshBinary }, args, limit) {
 
 function checkLimit(limit) {
   if (!positiveId(limit) || limit > 100) throw new ImsgError('invalid-limit');
+}
+
+// @relation(RF-SW-MESS-DOC-005, scope=line, role=Implementation)
+export function imessageDocuments(records, format, stale = false) {
+  if (selectors({format}).format !== docFormat) return records;
+  const messages = records.map(row => row.unsentAt ? {...row, text:'[Removed message]', attachments:[],
+    document:documentPage('[Removed message]')} : {...row, text:preview(row.text),
+    ...(stale && {stale:true}), document:documentPage(plainDocument(row.text))});
+  return bounded(messages, messages);
 }
 
 // Internal only: source is an operator-chosen label for one local Messages store,
@@ -139,11 +149,12 @@ export function createImsgReader({ source, binary = '/opt/homebrew/bin/imsg', ss
     };
   }
 
-  async function readHistory(conversation, { limit = 20 } = {}) {
+  async function readHistory(conversation, { limit = 20, format } = {}) {
     checkLimit(limit);
     checkConversation(conversation);
+    selectors({format});
     const rows = await readRows(connection, ['history', '--chat-id', String(conversation.nativeId)], limit);
-    return rows.map(row => normalizeMessage(conversation, row));
+    return imessageDocuments(rows.map(row => normalizeMessage(conversation, row)), format);
   }
 
   // Decoder only: the service does not launch a watcher yet. Unknown events

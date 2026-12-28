@@ -13,6 +13,7 @@ Use Node.js 22.19 or newer.
 
 ```sh
 npm ci
+npm run check
 npm test
 ```
 
@@ -42,9 +43,32 @@ together for the selected room event. This is public; bridge forwarding depends
 on the bridge. Room sync supplies `readEvent` from `m.fully_read`.
 The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
-bounded pages as requested, not copied to a local archive. The home/bridge
-retention policy is separate. `REFAINERY_MESS_CONFIG_DIR` and
+bounded pages as requested, not copied to a local archive. A bounded per-room
+redaction list prevents a stale response from reviving recently withdrawn
+content or artwork across a restart. The home/bridge retention policy is
+separate. `REFAINERY_MESS_CONFIG_DIR` and
 `REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
+
+### Document reads
+
+NOC's existing mail `read`, `thread`, `sync`, and `content` reads and chat
+`history`, `event`, and `relations` reads opt in with `format=doc-v1`. V1
+returns `rf-md-1` Markdown documents with explicit body availability. The
+UTF-8 body cap is 2 MiB, pages are at most 64 KiB at scalar boundaries, and
+serialized text responses are limited to 1 MiB. Large batches can carry
+revision/size descriptors instead of inline pages. Continue at `/content`
+with the exact account/mailbox/message, or `/event` with the exact
+conversation/event (and `part` for a text slot), using both the expected
+`revision` and byte `offset`. A changed revision returns 409; start at zero.
+
+The read pipeline in `source/document-*.mts` uses pinned npm parsers and
+serializers, with separate literal, MIME and explicit Matrix HTML policies.
+Conversion does not fetch links or images. Matrix rooms, including bridged
+LINE and iMessage, use the same authorized reader and preserve separate
+indexed artwork. The private native iMessage adapter and cache project old
+literal rows on read without changing the cache schema or checkpoint; the
+cache result is marked stale. There is no new direct iMessage service route.
+Synthetic contract tests load the sibling `refAInery-spec/fixtures/document-read`.
 
 ### Owned LINE sticker and emoji packs
 
@@ -86,16 +110,27 @@ read-only in MESS. Missing or invalid mail configuration does not stop Matrix.
 
 HELM uses the authenticated `GET /api/mess/mail/sync` projection for pimdir accounts. The optional `sync` field in `mail.json` defaults to `{"metadataMonths":null,"bodyMonths":24}`. `null` means all available mirrored history; integers 1–1200 are rolling UTC calendar months, and the body window cannot exceed the metadata window. For example, set `"sync":{"metadataMonths":24,"bodyMonths":6}` and restart MESS for the shorter policy. This never extends Neverest's coverage or triggers provider synchronization.
 
-A catalog request coalesces a complete Himalaya CLI envelope scan (cached in memory for two minutes). Clients send `since` with the last manifest revision, `page` for a changed 100-envelope page, or `bodies` for up to 16 comma-separated scoped content references. A stale reference requires a fresh catalog. Only complete listings replace the manifest. The scan is capped at 250,000 placements, responses at roughly 4 MiB, and missing or oversized bodies are retried later. The server rechecks envelopes rather than requiring a provider change log; clients resume by comparing persisted keys. Neither attachment bytes nor remote resources are fetched. Non-pimdir accounts retain manual browsing.
+A catalog request coalesces a complete Himalaya CLI envelope scan (cached in
+memory for two minutes). Send one of `since` (manifest revision), `page`
+(100-envelope page key), or `bodies` (up to 16 comma-separated scoped refs),
+alongside the optional document format. Only a complete scan replaces the
+manifest, capped at 250,000 placements. V1 uses separate, profile-tagged refs;
+clients can keep old metadata and compare new pages without resetting state.
+Refs include available envelope freshness evidence. Because a stable envelope
+is not proof of a stable body, V1 manifest replies (including `unchanged`)
+may include `revalidate`: a rotating batch of up to eight current body-window
+refs without a provider version hint. Clients should request those refs in
+body mode even when already hydrated. An exact open always re-reads the body.
+Non-pimdir accounts retain manual browsing.
 
-The Mail page searches the selected mailbox by sender, subject or (for pimdir)
-indexed body text. It reports the history bounds and incomplete index coverage
-when available. The view is chosen by the message content type: plain text when a
-plain-text part is present, HTML otherwise. An Auto / HTML / plain-text
-selector lets you override the default and hold an explicit view. Plain
-text is preferred and long bodies can be expanded. HTML is reduced to
-passive formatting in a sandbox with remote content blocked.
-Incoming attachments up to 4 MiB can be downloaded as files.
+Mail search still uses sender, subject or (for pimdir) indexed body text,
+with history bounds and incomplete coverage when available. A reading body
+prefers useful converted HTML, then literal plain text; attachments are outside
+the body. No mail route returns original HTML or offers remote image loading.
+Inline image descriptions are inert. Explicit attachments up to 4 MiB remain
+available through the existing exact-message download route. Old non-document
+callers may use the legacy plain projection, but must opt in for HTML-only
+mail. Draft, review and queue still handle plain text, not display Markdown.
 
 Opening an unread message in a writable pimdir account queues a separate
 mark-read change; the read itself has no side effect. MESS also offers explicit

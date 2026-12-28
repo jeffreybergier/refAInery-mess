@@ -1,6 +1,7 @@
 import { closeSync, lstatSync, openSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { imessageDocuments } from './imsg.mjs';
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const label = value => typeof value === 'string' && value.length > 0 && value.length <= 256;
@@ -177,10 +178,12 @@ export function openRecentCache({ path, source, generation, maxRows = 1000 }) {
     // Pass an ordered, contiguous batch of decoded watch events. A malformed
     // event rolls back the whole batch; don't skip it to advance the cursor.
     ingestEvents: (events, expectedRevision) => apply(events, expectedRevision, false),
-    listRecent: ({ limit = 20 } = {}) => getRecords(list, [], limit),
-    searchText: (text, { limit = 20 } = {}) => {
+    // Legacy rows already retain literal source text. Project on read: no
+    // parallel body table, data rewrite or replica/checkpoint migration.
+    listRecent: ({ limit = 20, format } = {}) => imessageDocuments(getRecords(list, [], limit), format, true),
+    searchText: (text, { limit = 20, format } = {}) => {
       if (!label(text)) throw new CacheError('invalid-search');
-      return getRecords(search, [text], limit);
+      return imessageDocuments(getRecords(search, [text], limit), format, true);
     },
     close: () => db.close(),
   });
