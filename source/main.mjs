@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
-import { openMatrixReader } from './matrix.mjs';
+import { MatrixIdentityError, openMatrixReader } from './matrix.mjs';
 import { createMail } from './mail.mjs';
 
 const env = process.env;
@@ -12,9 +12,11 @@ const config = env.REFAINERY_MESS_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join
 const state = env.REFAINERY_MESS_STATE_DIR || join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'refainery', 'mess');
 const port = Number(env.REFAINERY_NOC_MODULE_PORT ?? 8001);
 const uid = process.getuid();
+const startup = new AbortController();
 let stopping = false, socket;
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
   stopping = true;
+  startup.abort();
   socket?.terminate();
 });
 
@@ -94,9 +96,16 @@ try {
   await privateDirectory(state, true);
   const key = await secret(join(config, 'module.key'));
   if (!/^[a-f0-9]{64}$/u.test(key)) throw new Error('Invalid module credential.');
+  let retryMs = 1000;
   const reader = await openMatrixReader({ ...JSON.parse(await secret(join(config, 'matrix.json'))),
     token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json'), packsFile: join(state, 'line-packs.json'),
-    outboxFile: join(state, 'matrix-outbox.sqlite') });
+    outboxFile: join(state, 'matrix-outbox.sqlite'),
+    waitForMatrix: async () => {
+      if (retryMs === 1000) console.error('MESS waiting for Matrix to verify the send identity; retrying.');
+      await delay(retryMs, undefined, { signal: startup.signal });
+      retryMs = Math.min(30000, retryMs * 2);
+    } });
+  if (retryMs > 1000) console.error('MESS Matrix identity verified; continuing startup.');
   let mail;
   try {
     const settings = JSON.parse(await secret(join(config, 'mail.json')));
@@ -127,7 +136,12 @@ try {
     }
   })()]);
   reader.close();
-} catch {
-  console.error('MESS could not start. Check private configuration and state paths.');
-  process.exitCode = 1;
+} catch (error) {
+  if (error instanceof MatrixIdentityError) {
+    console.error('MESS could not verify the Matrix send identity. Check the account and token.');
+    process.exitCode = 78;
+  } else if (!stopping) {
+    console.error('MESS could not start. Check private configuration and state paths.');
+    process.exitCode = 1;
+  }
 }

@@ -6,6 +6,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMatrixReader } from '../source/matrix.mjs';
 
+test('startup waits for Matrix readiness but never retries rejected or mismatched identities', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-startup-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sendUser = '@me:matrix.test';
+  const options = { base: 'http://127.0.0.1:18008', token: 'fixture', sendText: true, sendUser,
+    stateFile: join(dir, 'state'), outboxFile: join(dir, 'outbox') };
+  let waits = 0, calls = 0;
+  const reader = await openMatrixReader({ ...options, waitForMatrix: async () => assert.ok(++waits <= 4),
+    fetch: async url => {
+      assert.ok(url.pathname.endsWith('/whoami'));
+      if (++calls <= 2) throw new TypeError('connection refused');
+      if (calls <= 4) return new Response(null, { status: calls === 3 ? 503 : 429 });
+      return Response.json({ user_id: sendUser });
+    } });
+  reader.close();
+  assert.equal(waits, 4);
+  for (const response of [new Response(null, { status: 401 }), new Response(null, { status: 403 }),
+    Response.json({ user_id: '@other:matrix.test' })]) {
+    await assert.rejects(openMatrixReader({ ...options, fetch: async () => response,
+      waitForMatrix: async () => assert.fail('unexpected retry') }), /identity is unverified/);
+  }
+});
+
 const source = provider => ({ provider, account: 'primary', protocol: provider });
 const state = (sender, protocol, title = 'Same title') => [
   { type: 'm.room.name', state_key: '', content: { name: title } },

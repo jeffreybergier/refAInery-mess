@@ -13,7 +13,11 @@ const userId = /^@[^\s:]+:[^\s]+$/u;
 
 const visible = room => !!room && !room.space;
 
-export async function openMatrixReader({ base, token, sources = [], stateFile, outboxFile, sendUser, sendText = false,
+export class MatrixIdentityError extends Error {
+  constructor() { super('Matrix send identity is unverified.'); }
+}
+
+export async function openMatrixReader({ base, token, sources = [], stateFile, outboxFile, sendUser, sendText = false, waitForMatrix,
   linePacks, packsFile, packBridge, fetch: request = globalThis.fetch }) {
   const origin = new URL(base);
   if (origin.origin !== base || origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1') {
@@ -52,7 +56,9 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       return await response.json();
     } catch (error) {
       if (error.status) throw error;
-      throw problem(503, 'Matrix request unavailable.');
+      const failure = problem(503, 'Matrix request unavailable.');
+      failure.transportFailure = error instanceof TypeError || error.name === 'TimeoutError';
+      throw failure;
     }
   }
 
@@ -93,8 +99,21 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   }
   if (linePacks && !sendText) throw new Error('LINE packs require a verified Matrix send account.');
   if (sendText) {
-    if (typeof sendUser !== 'string' || !userId.test(sendUser) || !outboxFile ||
-        (await query('/account/whoami')).user_id !== sendUser) throw new Error('Matrix send identity is unverified.');
+    if (typeof sendUser !== 'string' || !userId.test(sendUser) || !outboxFile) throw new MatrixIdentityError();
+    // Retry only the read-only identity probe, before opening the outbox.
+    let account;
+    for (;;) {
+      try {
+        account = await query('/account/whoami');
+        break;
+      } catch (error) {
+        const status = error.matrixStatus;
+        if (!(error.transportFailure || status === 408 || status === 429 || status >= 500)) throw new MatrixIdentityError();
+        if (!waitForMatrix) throw error;
+        await waitForMatrix();
+      }
+    }
+    if (account?.user_id !== sendUser) throw new MatrixIdentityError();
     identity = sendUser;
     const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
     if (linePacks) {
