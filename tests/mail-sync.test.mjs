@@ -19,6 +19,21 @@ function fixture(sync, count = 2, read) {
   });
   return {mail,rows,requests};
 }
+test('doc-v1 distinguishes temporary provider failures from missing messages in one batch',async()=>{
+  const format = 'doc-v1';
+  const {mail} = fixture(undefined,4,id=>{
+    if (id==='2') return {id,text:'ok'};
+    throw Object.assign(new Error(),{status:id==='0' ? 503 : 404});
+  });
+  const manifest = await mail('sync',{format});
+  const page = manifest.accounts[0].folders[0].pages[0].key;
+  const {messages} = await mail('sync',{format,page});
+  const refs = messages.slice(0,3).map(m=>m.ref);
+  const {bodies} = await mail('sync',{format,bodies:refs.join(',')});
+  assert.deepEqual(bodies.map(b=>b.ref),refs);
+  assert.deepEqual(bodies.map(b=>b.document.state),['pending','unavailable','ready']);
+});
+
 test('mail sync separates catalog, immutable metadata pages and scoped body batches',async()=>{
   const {mail,requests}=fixture();
   const m=await mail('sync');

@@ -113,7 +113,9 @@ async function batch(run, targets, refs, documents) {
         if (extra <= remaining) { remaining -= extra; bodies[i] = item; }
       }
     } catch (error) {
-      if (documents && [404,503].includes(error.status)) bodies[i] = {ref,document:nonReady('unavailable')};
+      // Keep the initial pending row for a transient 503, just as for a
+      // deferred read. Only a missing owner is authoritative here.
+      if (documents && error.status === 404) bodies[i] = {ref,document:nonReady('unavailable')};
       if (documents && error.status === 413) bodies[i] = {ref,document:nonReady('oversized')};
       if (![404,409,413,503].includes(error.status)) throw error;
     }
