@@ -46,7 +46,7 @@ type Art = { emoji:string; source:unknown };
 type Text = { markdown:string; quote:string; legacy:string };
 type Conversion = { state:'ready'; markdown:string; quote:string; parts?: (Art | Text)[] } | { state:'unavailable'|'oversized' };
 
-// @relation(RF-SW-MESS-DOC-003, RF-SW-MESS-DOC-004, RF-SW-MESS-DOC-006, scope=line, role=Implementation)
+// @relation(RF-SW-MESS-DOC-003, RF-SW-MESS-DOC-004, RF-SW-MESS-DOC-006, RF-SW-DOC-004, scope=line, role=Implementation)
 export function convertHtml(value: string, { chat = false, omitReply = false } = {}): Conversion {
   if (Buffer.byteLength(value) > 4 * maxDocumentBytes) return {state:'oversized'};
   let tags = 0;
@@ -56,6 +56,7 @@ export function convertHtml(value: string, { chat = false, omitReply = false } =
   const charge = (label: string) => {
     if ((expanded += Buffer.byteLength(label) + 4) > maxDocumentBytes) throw new TreeLimit();
   };
+  // @relation(RF-SW-DOC-005, scope=range_start, role=Implementation)
   function clean(n: RootContent, depth = 0, inCode = false): ElementContent[] {
     if (++count > 45_000 || depth > 48) throw new TreeLimit();
     if (n.type === 'text') return [plain(n.value)];
@@ -82,6 +83,7 @@ export function convertHtml(value: string, { chat = false, omitReply = false } =
       const url = !inCode && href(p.href);
       return url ? [element(tag, children, {href:url})] : children;
     }
+    // @relation(RF-SW-DOC-005, scope=range_end)
     if (!allowed.has(tag)) return [element(tag === 'mx-reply' ? 'div' : 'span', children)];
     if (tag === 'table') return normalizeTable(element(tag, children, {role:p.role}), charge);
     const properties: Element['properties'] = {};

@@ -2,7 +2,7 @@ export const profile = 'rf-md-1';
 export const maxDocumentBytes = 2_097_152;
 export const canonical = (value: string) => value.toWellFormed().replace(/\0/g, '\ufffd').replace(/\r\n?/g, '\n');
 
-// @relation(RF-SW-MESS-DOC-005, scope=line, role=Implementation)
+// @relation(RF-SW-MESS-DOC-005, RF-SW-DOC-002, scope=line, role=Implementation)
 export function literal(value: string): string {
   const source = canonical(value);
   // CommonMark discards boundary LFs and collapses consecutive blank lines.

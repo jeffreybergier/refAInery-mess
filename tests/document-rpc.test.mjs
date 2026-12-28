@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 
-// @relation(RF-SW-MESS-DOC-002, RF-SW-MESS-DOC-005, scope=line, role=Test)
+// @relation(RF-SW-TEST-MESS-DOC-002, RF-SW-TEST-MESS-DOC-005, scope=line, role=Test)
 test('the executable module speaks doc-v1 over its existing registered peer', {timeout:12000}, async () => {
   const dir = await mkdtemp(join(tmpdir(),'mess-doc-rpc-'));
   const config = join(dir,'config');

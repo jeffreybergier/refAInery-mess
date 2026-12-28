@@ -21,7 +21,7 @@ test('MIME selection distinguishes alternatives, empty, attachment-only and miss
   assert.equal(selectMail(null).document.state, 'unavailable');
 });
 
-// @relation(RF-SW-TEST-MESS-DOC-003, scope=line, role=Test)
+// @relation(RF-SW-TEST-MESS-DOC-003, RF-SW-TEST-DOC-004, scope=line, role=Test)
 test('conversion keeps hard breaks, nested history, tables and exact fenced code', async () => {
   const { convertHtml } = await import('../source/document-html.mts');
   const { markdown, quote } = convertHtml(sources.html.newsletter.input);
@@ -36,7 +36,7 @@ test('conversion keeps hard breaks, nested history, tables and exact fenced code
   assert.match(convertHtml(sources.html.malformed.input).quote, /Malformed & valid\nNext bold/);
 });
 
-// @relation(RF-SW-TEST-MESS-DOC-004, scope=line, role=Test)
+// @relation(RF-SW-TEST-MESS-DOC-004, RF-SW-TEST-DOC-005, scope=line, role=Test)
 test('parsed source policy strips active content, tracking and resource targets without I/O', async t => {
   t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected network request'));
   const { convertHtml } = await import('../source/document-html.mts');
@@ -55,7 +55,7 @@ test('literal punctuation, breaks and Unicode match the exact profile fixture', 
   assert.equal(literal('  a \n\n\n\tx\u0000\ud800'), '```\n  a \n\n\n\tx��\n```');
 });
 
-// @relation(RF-SW-DOC-007, scope=line, role=Test)
+// @relation(RF-SW-TEST-DOC-007, scope=line, role=Test)
 test('transfer fixtures reassemble exactly with scalar alignment, revision checks and size limits', async () => {
   const { documentPage, selectors } = await import('../source/document-wire.mjs');
   const [split, exact, over] = fixture('transfer').recipes;

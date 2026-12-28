@@ -42,7 +42,7 @@ function mailFixture() {
   return {mail,calls,primary,meta};
 }
 
-// @relation(RF-SW-TEST-MESS-DOC-002, RF-SW-MAIL-DOC-001, scope=line, role=Test)
+// @relation(RF-SW-TEST-MESS-DOC-002, RF-SW-TEST-MAIL-DOC-001, scope=line, role=Test)
 test('read, native thread, sync and exact content agree without exposing raw alternatives', async () => {
   const {mail,calls} = mailFixture();
   const query = {...owner,format};
@@ -101,6 +101,7 @@ test('HTML-only quote is readable outgoing plain, explicitly reviewed and queued
   assert.deepEqual(calls.filter(c=>c.args.includes('--send')).map(c=>c.input),[body]);
 });
 
+// @relation(RF-SW-TEST-MESS-DOC-006, scope=line, role=Test)
 test('chat readers share revisions and reject wrong slots, revisions and rooms', async t => {
   const id = '!room:example.invalid';
   const root = {...sources.chat.matrixEvent,origin_server_ts:42,room_id:id,sender:'@synthetic:example.invalid'};
@@ -134,7 +135,7 @@ test('chat readers share revisions and reject wrong slots, revisions and rooms',
   await assert.rejects(reader.event(id,root.event_id,{format,part:0}),{status:404});
 });
 
-// @relation(RF-SW-MESS-DOC-006, scope=line, role=Test)
+// @relation(RF-SW-TEST-MESS-DOC-006, scope=line, role=Test)
 test('a warm Matrix room cursor survives upgrade and learned redactions outlive stale backend echoes', async t => {
   const dir = await mkdtemp(join(tmpdir(),'mess-doc-state-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));

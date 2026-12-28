@@ -17,25 +17,39 @@ function cutoff(now, months) {
 function projection(policy, documents) {
   const accounts = [], pages = new Map(), targets = new Map(), unhinted = [];
   const limit = documents ? responseLimit : legacyLimit;
+  let oversized = false;
   function folder(account, mailbox, rows, history) {
+    if (oversized) return;
     const folder = {...mailbox, pages:[]};
-    // Anchor pages at the old end so arrivals usually change only the head page.
-    for (const group of [rows,history]) for (let i=0; i<group.length;) {
-      const messages = group.slice(i,i+((group.length-i)%100 || 100));
-      const id = digest(messages);
-      if (jsonBytes({messages}) > limit) throw fail(413);
-      folder.pages.push({key:id,archive:group===history});
-      pages.set(id,messages);
-      i += messages.length;
+    const overhead = jsonBytes({messages:[]});
+    for (const group of [rows,history]) {
+      const refs = [];
+      // Pack from the old end so arrivals usually change only the head page.
+      for (let end=group.length; end>0;) {
+        let start=end, bytes=overhead;
+        while (start>0 && end-start<100) {
+          const extra=jsonBytes(group[start-1]) + (start<end ? 1 : 0);
+          if (documents && bytes+extra>limit) break;
+          bytes+=extra;
+          start--;
+        }
+        if (start===end || bytes>limit) { oversized=true; return; }
+        const messages=group.slice(start,end), id=digest(messages);
+        refs.push({key:id,archive:group===history});
+        pages.set(id,messages);
+        end=start;
+      }
+      for (const ref of refs.reverse()) folder.pages.push(ref);
     }
     account.folders.push(folder);
   }
-  function manifest() {
-    const result = {policy, accounts, ...(documents ? {profile} : {}), revision:digest(documents ? [profile,policy,accounts] : [policy,accounts])};
-    if (jsonBytes(result) > limit - (documents ? 1024 : 0)) throw fail(413);
-    return result;
+  function finish() {
+    if (oversized) return;
+    const catalog = {policy, accounts, ...(documents ? {profile} : {}), revision:digest(documents ? [profile,policy,accounts] : [policy,accounts])};
+    if (jsonBytes(catalog) > limit - (documents ? 1024 : 0)) return;
+    return {catalog,pages,targets,unhinted};
   }
-  return {accounts, pages, targets, unhinted, folder, manifest};
+  return {accounts,targets,unhinted,folder,finish};
 }
 
 // A complete scan is published atomically. Never infer a removal from partial CLI output.
@@ -79,7 +93,8 @@ async function snapshot(run, discover, {metadataMonths=null, bodyMonths=24}, now
       doc.folder(docAccount,folder,docRows,docHistory);
     }
   }
-  return {legacy:{...legacy, catalog:legacy.manifest()}, doc:{...doc, catalog:doc.manifest()}};
+  // A size failure invalidates only its own wire projection, not the scan.
+  return {legacy:legacy.finish(), doc:doc.finish()};
 }
 
 async function batch(run, targets, refs, documents) {
@@ -117,7 +132,7 @@ export function mailSync(run,discover,settings) {
     const view = documents ? 'doc' : 'legacy';
     if (p.page !== undefined) {
       if (!key(p.page)) throw fail(400);
-      const messages = current?.[view].pages.get(p.page);
+      const messages = current?.[view]?.pages.get(p.page);
       if (!messages) throw fail(409);
       return {messages};
     }
@@ -125,11 +140,12 @@ export function mailSync(run,discover,settings) {
       if (typeof p.bodies !== 'string') throw fail(400);
       const refs = p.bodies.split(',');
       if (refs.length>16 || !refs.every(key) || new Set(refs).size!==refs.length) throw fail(400);
-      const targets = current?.[view].targets;
+      const targets = current?.[view]?.targets;
       if (!refs.every(ref=>targets?.has(ref))) throw fail(409);
       const {stale,response} = await batch(run,targets,refs,documents);
       if (stale) { expires = 0; throw fail(409); }
-      if (current[view].targets !== targets && refs.some(ref=>!current[view].targets.has(ref))) throw fail(409);
+      const latest = current[view]?.targets;
+      if (latest !== targets && refs.some(ref=>!latest?.has(ref))) throw fail(409);
       return response;
     }
     if (p.since !== undefined && !key(p.since)) throw fail(400);
@@ -139,6 +155,7 @@ export function mailSync(run,discover,settings) {
       }).finally(()=>{scanning=undefined;});
       await scanning;
     }
+    if (!current[view]) throw fail(413);
     const {catalog,unhinted} = current[view];
     const response = catalog.revision===p.since ? {unchanged:true} : catalog;
     if (!documents || !unhinted.length) return response;

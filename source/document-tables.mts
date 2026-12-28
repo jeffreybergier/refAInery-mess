@@ -9,7 +9,7 @@ const label = (node: ElementContent): string => node.type === 'text' ? node.valu
   node.tagName === 'br' ? ' ' : node.children.map(label).join('') : '';
 const span = (n: unknown) => Math.max(1, Math.min(256, parseInt(String(n), 10) || 1));
 
-// @relation(RF-SW-MESS-DOC-003, scope=line, role=Implementation)
+// @relation(RF-SW-MESS-DOC-003, RF-SW-DOC-004, scope=line, role=Implementation)
 export function normalizeTable(table: Element, charge: (text: string) => void): Element[] {
   const children = elements(table);
   const captions = children.filter(n => n.tagName === 'caption').map(n => element('p', n.children));

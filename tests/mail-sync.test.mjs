@@ -35,7 +35,7 @@ test('mail sync separates catalog, immutable metadata pages and scoped body batc
   await assert.rejects(mail('sync',{page:'a'.repeat(64)}),{status:409});
   await assert.rejects(mail('sync',{bodies:'invalid'}),{status:400});
 });
-// @relation(RF-SW-MESS-DOC-002, scope=line, role=Test)
+// @relation(RF-SW-TEST-MESS-DOC-002, RF-SW-TEST-MAIL-DOC-001, scope=line, role=Test)
 test('doc-v1 keeps every ref in a JSON-bounded batch and rotates all unhinted current bodies',async()=>{
   const payload = '\\'.repeat(70000), format = 'doc-v1';
   const {mail} = fixture(undefined,21, id => ({id,text:payload}));
@@ -58,6 +58,48 @@ test('doc-v1 keeps every ref in a JSON-bounded batch and rotates all unhinted cu
     response.revalidate.forEach(ref=>seen.add(ref));
   }
   assert.deepEqual(seen,new Set(messages.filter(m=>m.hydrate).map(m=>m.ref)));
+});
+
+test('large metadata pages retain all ordered rows in both sync modes', async()=>{
+  const {mail,rows,requests}=fixture({metadataMonths:24,bodyMonths:6},101);
+  for (const row of rows) row.subject='"京都\\'.repeat(1800);
+  const legacy=await mail('sync');
+  const format='doc-v1', manifest=await mail('sync',{format});
+  const folder=m=>m.accounts[0].folders[0];
+  const read=async (m,p,limit)=>{
+    const messages=[];
+    for (const {key:page,archive} of folder(m).pages) {
+      const response=await mail('sync',{...p,page});
+      assert.ok(jsonBytes(response)<=limit);
+      assert.ok(response.messages.length>0 && response.messages.length<=100);
+      assert.ok(response.messages.every(row=>archive === (row.id==='100')));
+      messages.push(...response.messages);
+    }
+    assert.deepEqual(messages.map(({id,subject})=>({id,subject})),rows.map(({id,subject})=>({id,subject})));
+  };
+  assert.deepEqual(folder(legacy).pages.map(p=>p.archive),[false,true]);
+  assert.ok(folder(manifest).pages.length>folder(legacy).pages.length);
+  await read(legacy,{},4*1024*1024);
+  await read(manifest,{format},responseLimit);
+  await assert.rejects(mail('sync',{format,page:folder(legacy).pages[0].key}),{status:409});
+  assert.equal(requests.filter(a=>a[0]==='envelope').length,1);
+  assert.ok(!requests.some(a=>a[0]==='message'));
+});
+
+test('a single row that cannot fit doc-v1 does not invalidate the legacy view', async()=>{
+  const {mail,rows}=fixture();
+  rows[0].subject='"'.repeat(responseLimit/2);
+  const format='doc-v1';
+  await assert.rejects(mail('sync',{format}),{status:413});
+  const legacy=await mail('sync');
+  const page=legacy.accounts[0].folders[0].pages[0].key;
+  const {messages}=await mail('sync',{page});
+  assert.equal(messages[0].subject,rows[0].subject);
+  await assert.rejects(mail('sync',{format}),{status:413});
+  await assert.rejects(mail('sync',{format,page}),{status:409});
+  await assert.rejects(mail('sync',{format,bodies:messages[0].ref}),{status:409});
+  assert.deepEqual(await mail('sync',{since:legacy.revision}),{unchanged:true});
+  assert.deepEqual(await mail('sync',{bodies:messages[0].ref}),{bodies:[{ref:messages[0].ref,text:'body'}]});
 });
 
 test('provider freshness evidence supersedes an old ref without changing the envelope id', async()=>{
