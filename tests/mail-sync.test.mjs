@@ -34,6 +34,18 @@ test('doc-v1 distinguishes temporary provider failures from missing messages in 
   assert.deepEqual(bodies.map(b=>b.document.state),['pending','unavailable','ready']);
 });
 
+test('doc-v1 counts unread placements across current and historical pages without reading bodies',async()=>{
+  const {mail,rows,requests}=fixture({metadataMonths:24,bodyMonths:6},102);
+  rows[0].flags=[{iana:'seen'}];
+  const {accounts}=await mail('sync',{format:'doc-v1'});
+  const folder=accounts[0].folders[0];
+  assert.equal(folder.pages.length,3);
+  assert.equal(folder.unread,101);
+  assert(!requests.some(a=>a[0]==='message'));
+  const empty=fixture(undefined,0);
+  assert.equal((await empty.mail('sync',{format:'doc-v1'})).accounts[0].folders[0].unread,0);
+});
+
 test('mail sync separates catalog, immutable metadata pages and scoped body batches',async()=>{
   const {mail,requests}=fixture();
   const m=await mail('sync');

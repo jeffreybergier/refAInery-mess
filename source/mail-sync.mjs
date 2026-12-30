@@ -21,6 +21,9 @@ function projection(policy, documents) {
   function folder(account, mailbox, rows, history) {
     if (oversized) return;
     const folder = {...mailbox, pages:[]};
+    // The device may never fetch historical envelope pages. Count each
+    // placement once in the complete scan, before splitting into pages.
+    if (documents) folder.unread = 0;
     const overhead = jsonBytes({messages:[]});
     for (const group of [rows,history]) {
       const refs = [];
@@ -32,6 +35,7 @@ function projection(policy, documents) {
           if (documents && bytes+extra>limit) break;
           bytes+=extra;
           start--;
+          if (documents && !group[start].seen) folder.unread++;
         }
         if (start===end || bytes>limit) { oversized=true; return; }
         const messages=group.slice(start,end), id=digest(messages);

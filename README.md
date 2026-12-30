@@ -114,7 +114,10 @@ A catalog request coalesces a complete Himalaya CLI envelope scan (cached in
 memory for two minutes). Send one of `since` (manifest revision), `page`
 (100-envelope page key), or `bodies` (up to 16 comma-separated scoped refs),
 alongside the optional document format. Only a complete scan replaces the
-manifest, capped at 250,000 placements. V1 uses separate, profile-tagged refs;
+manifest, capped at 250,000 placements. Each doc-v1 folder includes `unread`,
+the number of unseen placements in the complete mirror, including pages outside
+the metadata window. It is not an estimate from downloaded pages or a claim
+about mail the provider has not mirrored. V1 uses separate, profile-tagged refs;
 clients can keep old metadata and compare new pages without resetting state.
 Refs include available envelope freshness evidence. Because a stable envelope
 is not proof of a stable body, V1 manifest replies (including `unchanged`)
