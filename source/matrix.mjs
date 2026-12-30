@@ -14,6 +14,18 @@ const userId = /^@[^\s:]+:[^\s]+$/u;
 
 const visible = room => !!room && !room.space;
 
+function latestMessageTime(id, events) {
+  let latest = 0;
+  for (const event of events) {
+    if (event && (!event.room_id || event.room_id === id) && validEvent(event.event_id) &&
+        messageTypes.includes(event.type) && !Object.hasOwn(event, 'state_key') && !redacted(event) &&
+        relation(event)?.rel_type !== 'm.replace' && Number.isSafeInteger(event.origin_server_ts)) {
+      latest = Math.max(latest, event.origin_server_ts);
+    }
+  }
+  return latest;
+}
+
 export class MatrixIdentityError extends Error {
   constructor() { super('Matrix send identity is unverified.'); }
 }
@@ -81,6 +93,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       // Display service only: preserve the provider/account on queued sends.
       ...(bridge?.protocol === 'imessage-sms' ? { service: 'sms' } : {}),
       historyRevision: room.historyRevision ?? 0,
+      ...(room.lastMessageAt > 0 ? { timestamp: room.lastMessageAt } : {}),
       ...(room.readEvent ? { readEvent: room.readEvent } : {}),
       ...(packs && isLine(room) ? { sendArtwork: canSend(room) } : {}),
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
@@ -152,6 +165,35 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     account_data: { types: ['m.fully_read'] }, ephemeral: { types: [] }, state: { types: stateTypes },
     timeline: { types: timelineTypes, limit: 30 },
   } });
+  let backfillAfter = '';
+  async function backfillActivity(rooms) {
+    // A legacy snapshot has no activity times. Fill a bounded batch from
+    // newest history without restarting sync or re-fetching complete histories.
+    const pending = Object.keys(rooms).filter(id => visible(rooms[id]) && rooms[id].lastMessageAt === undefined).sort();
+    if (!pending.length) return false;
+    const next = pending.findIndex(id => id > backfillAfter);
+    const start = next < 0 ? 0 : next;
+    const batch = pending.slice(start, start + 8);
+    backfillAfter = batch.at(-1);
+    const found = await Promise.all(batch.map(async id => {
+      const room = rooms[id], from = room.activityCursor;
+      let page;
+      try {
+        page = await query(`/rooms/${encodeURIComponent(id)}/messages`, { dir: 'b', limit: '30',
+          filter: JSON.stringify({ types: messageTypes }), ...(from ? { from } : {}) });
+      } catch { return false; } // Retry this room on a later pass without blocking other rooms.
+      if (!Array.isArray(page?.chunk)) return false;
+      const timestamp = latestMessageTime(id, page.chunk.slice(0, 30));
+      if (!timestamp && cursorOK(page.end) && page.end !== from) room.activityCursor = page.end;
+      else {
+        room.lastMessageAt = timestamp;
+        delete room.activityCursor;
+      }
+      return timestamp > 0;
+    }));
+    return found.some(Boolean);
+  }
+
   async function update() {
     try {
       const reply = await query('/sync', { filter, timeout: '0', ...(snapshot.since ? { since: snapshot.since } : {}) }, { timeout: 20000 });
@@ -196,6 +238,13 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         }
         rooms[id] = room;
         if ((visible(snapshot.rooms[id]) || visible(room)) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
+        if (visible(room)) {
+          const timestamp = latestMessageTime(id, joined.timeline?.events ?? []);
+          if (timestamp > (room.lastMessageAt ?? 0)) {
+            room.lastMessageAt = timestamp;
+            delete room.activityCursor;
+          } else if (!snapshot.rooms[id] && !joined.timeline?.limited) room.lastMessageAt = 0;
+        }
         if (visible(room) && (joined.timeline?.limited || joined.timeline?.events?.some(event => changeTypes.includes(event.type)))) {
           // Persist with the sync token. A client can miss every live notification
           // and still detect this room's changes without reading any message body.
@@ -204,6 +253,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         }
         outbox?.observe(id, joined.timeline?.events ?? []);
       }
+      if (await backfillActivity(rooms)) reset = true;
       const next = { scope, includesReadMarkers: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;
       try {

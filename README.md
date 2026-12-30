@@ -41,6 +41,10 @@ opening history and syncing never send read receipts. On a verified writable
 account, explicit `mess.read` posts `m.read`, `m.read.private` and `m.fully_read`
 together for the selected room event. This is public; bridge forwarding depends
 on the bridge. Room sync supplies `readEvent` from `m.fully_read`.
+Conversations expose the last observed message time as `timestamp` (Unix
+milliseconds) so HELM can sort by recency. Edits, reactions, and read markers
+aren't new messages. Older snapshots backfill these timestamps in bounded
+history batches without losing their sync cursor.
 The service stores the room index and sync cursor atomically
 under `${XDG_STATE_HOME:-$HOME/.local/state}/refainery/mess`. History is fetched in
 bounded pages as requested, not copied to a local archive. A bounded per-room

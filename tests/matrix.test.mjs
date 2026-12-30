@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMatrixReader } from '../source/matrix.mjs';
@@ -37,6 +37,80 @@ const state = (sender, protocol, title = 'Same title') => [
 const room = events => ({ state: { events } });
 const space = { type: 'm.room.create', state_key: '', content: { type: 'm.space' } };
 const line = '!line:matrix.test', apple = '!apple:matrix.test', other = '!unknown:matrix.test';
+
+const chatEvent = (event_id, origin_server_ts, type = 'm.room.message', content = { body: 'private' }) =>
+  ({ event_id, origin_server_ts, type, content });
+const withTimeline = (events, state = [], limited = false) => ({ state: { events: state }, timeline: { events, limited } });
+
+test('conversation activity tracks message time rather than sync time, reactions or edits', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-activity-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = 1_800_000_000_000;
+  const batches = [
+    { [line]: withTimeline([chatEvent('$incoming', base + 3000)], state('@line:matrix.test', 'line')),
+      [apple]: withTimeline([chatEvent('$earlier', base + 1000)], state('@apple:matrix.test', 'imessage')) },
+    { [apple]: withTimeline([{ ...chatEvent('$sent', base + 5000), sender: '@me:matrix.test' }]) },
+    { [line]: withTimeline([chatEvent('$reaction', base + 9000, 'm.reaction'),
+      chatEvent('$edit', base + 8000, 'm.room.message', { 'm.relates_to': { rel_type: 'm.replace' } }),
+      chatEvent('$redaction', base + 7000, 'm.room.redaction'),
+      chatEvent('$old', base + 2000), chatEvent('$invalid', Number.MAX_VALUE)]) },
+    {},
+  ];
+  let round = 0;
+  const options = { base: 'http://127.0.0.1:18008', token: 'fixture', stateFile: join(dir, 'state'),
+    sources: [source('line'), source('imessage')], fetch: async url => {
+      assert.ok(url.pathname.endsWith('/sync'));
+      return Response.json({ next_batch: `batch-${round}`, rooms: { join: batches[round++] } });
+    } };
+  const timestamps = reader => Object.fromEntries(reader.list().conversations.map(row => [row.provider, row.timestamp]));
+  const reader = await openMatrixReader(options);
+  await reader.sync();
+  assert.deepEqual(timestamps(reader), { line: base + 3000, imessage: base + 1000 });
+  assert.ok(await reader.sync(), 'a newer message invalidates the conversation list');
+  assert.deepEqual(timestamps(reader), { line: base + 3000, imessage: base + 5000 });
+  await reader.sync();
+  const restarted = await openMatrixReader(options);
+  await restarted.sync();
+  assert.deepEqual(timestamps(restarted), { line: base + 3000, imessage: base + 5000 });
+});
+
+test('backfills existing quiet rooms without discarding their sync position', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-activity-backfill-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'state');
+  const options = { base: 'http://127.0.0.1:18008', token: 'fixture', stateFile, sources: [source('line'), source('imessage')] };
+  const first = await openMatrixReader({ ...options, fetch: async () => Response.json({ next_batch: 'old-cursor', rooms: { join: {
+    [line]: room(state('@line:matrix.test', 'line')), [apple]: room(state('@apple:matrix.test', 'imessage')),
+    [other]: room([space]),
+  } } }) });
+  await first.sync();
+  const saved = JSON.parse(await readFile(stateFile, 'utf8'));
+  for (const room of Object.values(saved.rooms)) delete room.lastMessageAt;
+  await writeFile(stateFile, JSON.stringify(saved));
+
+  let round = 0;
+  const historyReads = [];
+  const reader = await openMatrixReader({ ...options, fetch: async url => {
+    if (url.pathname.endsWith('/sync')) {
+      assert.equal(url.searchParams.get('since'), round ? `next-${round}` : 'old-cursor');
+      return Response.json({ next_batch: `next-${++round}` });
+    }
+    assert.equal(url.searchParams.get('dir'), 'b');
+    assert.equal(url.searchParams.get('from'), round === 2 ? 'older' : null);
+    const id = decodeURIComponent(url.pathname.split('/').at(-2));
+    historyReads.push([id, round]);
+    if (id === apple && round === 1) return Response.json({ chunk: [], end: 'older' });
+    assert.ok(id === line && round === 1 || id === apple && round === 2);
+    return Response.json({ chunk: [chatEvent('$existing', id === line ? 1_800_000_001_000 : 1_800_000_002_000)] });
+  } });
+  await reader.sync();
+  assert.equal(reader.list().conversations.find(row => row.id === line).timestamp, 1_800_000_001_000);
+  assert.ok(await reader.sync(), 'a timestamp discovered by backfill invalidates the list');
+  assert.deepEqual(reader.list().conversations.map(row => [row.provider, row.timestamp]),
+    [['imessage', 1_800_000_002_000], ['line', 1_800_000_001_000]]);
+  assert.equal(await reader.sync(), null);
+  assert.deepEqual(historyReads, [[apple, 1], [line, 1], [apple, 2]]);
+});
 
 test('only explicit Read advances both receipts and the synced marker for the exact room event', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-receipts-'));
