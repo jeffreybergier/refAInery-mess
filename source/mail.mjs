@@ -111,8 +111,24 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
     const now = Date.now();
     for (const [key, item] of drafts) if (item.until <= now) { drafts.delete(key); void item.cleanup?.(); }
   };
-  const discover = async () => (await run(['account', 'list'])).accounts.map(row => ({ name: row.name,
-    default: row.default === true, local: row.backends.includes('pimdir') && !row.notBuilt?.includes('pimdir') }));
+  // Keep published placement IDs stable across an explicitly configured CLI rename.
+  const ids = settings?.accountIds ?? {};
+  if (typeof ids !== 'object' || Array.isArray(ids)) throw fail(503);
+  const reserved = new Map();
+  for (const [cliName, id] of Object.entries(ids)) {
+    if (!valid(cliName) || !valid(id) || reserved.has(id)) throw fail(503);
+    reserved.set(id, cliName);
+  }
+  const discover = async () => {
+    const used = new Set();
+    return (await run(['account', 'list'])).accounts.map(row => {
+      const name = Object.hasOwn(ids, row.name) ? ids[row.name] : row.name;
+      if (!valid(row.name) || used.has(name) || (reserved.has(name) && reserved.get(name) !== row.name)) throw fail(503);
+      used.add(name);
+      return { name, ...(name === row.name ? {} : { displayName: row.name }),
+        default: row.default === true, local: row.backends.includes('pimdir') && !row.notBuilt?.includes('pimdir') };
+    });
+  };
   const sync = mailSync(run, discover, settings?.sync);
   return async function mail(action, p = {}) {
     if (!p || typeof p !== 'object' || Array.isArray(p)) throw fail(400);
@@ -168,7 +184,7 @@ export function createMail(settings, run = cli(settings), { attachmentDirectory 
     if (!valid(p.account)) throw fail(400);
     const account = (await discover()).find(row => row.name === p.account);
     if (!account) throw fail(404);
-    const scope = [opt('account', account.name), ...(account.local ? ['--backend=pimdir'] : [])];
+    const scope = [opt('account', account.displayName ?? account.name), ...(account.local ? ['--backend=pimdir'] : [])];
     const mailboxes = () => discoverMailboxes(run, scope, account.local);
     if (action === 'mailboxes') return { mailboxes: await mailboxes() };
     if (action === 'thread') {

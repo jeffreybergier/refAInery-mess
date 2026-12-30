@@ -108,6 +108,8 @@ It prefers `pimdir` when available and supports thread lookup and queueing on
 that backend. Other accounts are discoverable and browsable via the CLI but
 read-only in MESS. Missing or invalid mail configuration does not stop Matrix.
 
+When renaming a Himalaya account, set `"accountIds":{"New name":"old-id"}` in `mail.json` and restart MESS. Keys are exact CLI names; values retain the existing wire `name` for links, drafts and cached placements. The catalog supplies the current CLI name as `displayName` when different. Never reuse an ID for another account. Ambiguous IDs fail discovery rather than choosing a target.
+
 HELM uses the authenticated `GET /api/mess/mail/sync` projection for pimdir accounts. The optional `sync` field in `mail.json` defaults to `{"metadataMonths":null,"bodyMonths":24}`. `null` means all available mirrored history; integers 1–1200 are rolling UTC calendar months, and the body window cannot exceed the metadata window. For example, set `"sync":{"metadataMonths":24,"bodyMonths":6}` and restart MESS for the shorter policy. This never extends Neverest's coverage or triggers provider synchronization.
 
 A catalog request coalesces a complete Himalaya CLI envelope scan (cached in

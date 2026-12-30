@@ -66,7 +66,7 @@ async function snapshot(run, discover, {metadataMonths=null, bodyMonths=24}, now
     if (!account.local) { legacy.accounts.push(account); doc.accounts.push(account); continue; }
     const legacyAccount = {...account, folders:[]}, docAccount = {...account, folders:[]};
     legacy.accounts.push(legacyAccount); doc.accounts.push(docAccount);
-    const scope = [opt('account',account.name),'--backend=pimdir'];
+    const scope = [opt('account',account.displayName ?? account.name),'--backend=pimdir'];
     for (const folder of await discoverMailboxes(run,scope,true)) {
       const target = [...scope,opt('mailbox',folder.id)];
       const ids = new Set(), rows = [], history = [], docRows = [], docHistory = [];

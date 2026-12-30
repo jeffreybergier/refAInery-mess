@@ -34,6 +34,31 @@ test('doc-v1 distinguishes temporary provider failures from missing messages in 
   assert.deepEqual(bodies.map(b=>b.document.state),['pending','unavailable','ready']);
 });
 
+test('a renamed account retains its placement keys and uses the new CLI name', async()=>{
+  let names=['work'];
+  const run=async args=>{
+    if (args[0]==='account') return {accounts:names.map(name=>({name,backends:['pimdir']}))};
+    assert.ok(args.includes(`--account=${names[0]}`));
+    if (args[0]==='pimdir') return {mailboxes:[{id:'f',name:'Inbox',role:'inbox'}]};
+    return {envelopes:[{id:'1',subject:'Letter',flags:[]}], total:1};
+  };
+  const format='doc-v1';
+  const before=await createMail({},run)('sync',{format});
+  names=['Work'];
+  const mail=createMail({accountIds:{Work:'work'}},run);
+  const after=await mail('sync',{format});
+  assert.equal(after.accounts[0].name,'work');
+  assert.equal(after.accounts[0].displayName,'Work');
+  assert.notEqual(after.revision,before.revision);
+  assert.deepEqual(after.accounts[0].folders,before.accounts[0].folders);
+  await mail('list',{account:'work',mailbox:'f'});
+  await assert.rejects(mail('list',{account:'Work',mailbox:'f'}),{status:404});
+  names.push('work');
+  await assert.rejects(mail('accounts'),{status:503});
+  names=['work']; // The ID is still reserved even if the renamed account disappears.
+  await assert.rejects(mail('list',{account:'work',mailbox:'f'}),{status:503});
+});
+
 test('doc-v1 counts unread placements across current and historical pages without reading bodies',async()=>{
   const {mail,rows,requests}=fixture({metadataMonths:24,bodyMonths:6},102);
   rows[0].flags=[{iana:'seen'}];
