@@ -86,14 +86,17 @@ Synapse, and the LINE protocol mapped in `sources`, add this optional object to
 
 The LINE appservice must listen on **pod loopback only** with authenticated
 Matrix-token provisioning enabled. Do not publish its provisioning port.
-MESS runs a bounded `podman exec` call to the configured container and never
-passes the Matrix token via a command-line argument. Imported pack assets are
-read from the bridge's Matrix image-pack state only if the room is an
-invite-only Space joined by the verified account and the configured bot.
-The local receipt contains Matrix state references, not image bytes. The picker
-is available only in sendable rooms whose LINE bridge metadata comes from the
-configured bot. Importing a pack does not send a chat message; composing or
-choosing artwork still requires an explicit **Send**.
+MESS verifies the bot and its single LINE login, then automatically provisions
+owned sticker and emoji packs one at a time, independent of any client.
+It refreshes the inventory every five minutes and records progress before
+attempting imports so it can reconcile private Matrix state after an interrupted
+response. MESS runs bounded `podman exec` calls and never passes the Matrix
+token via a command-line argument. Artwork is read only from the verified
+account's invite-only Space joined by that account and the bot. Local receipts
+contain Matrix state references, not image bytes. Authorized HELM clients sync
+one catalog per verified account. The picker still appears only in eligible
+LINE rooms. Neither import nor selecting artwork sends a chat message: sending
+still requires an explicit **Send**.
 
 ### Mail through Himalaya
 

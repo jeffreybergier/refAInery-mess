@@ -16,13 +16,13 @@ export function linePackBridge({ container, port }, user, token) {
   if (!valid(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u, container) || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('Invalid LINE pack bridge configuration.');
   }
-  return (action, pack) => new Promise((resolve, reject) => {
+  return (action, pack, login) => new Promise((resolve, reject) => {
     const failed = () => reject(problem(503, 'LINE pack bridge unavailable.'));
-    const path = action === 'list' ? 'list' : 'import';
-    const query = new URLSearchParams({ user_id: user, ...(pack && { pack_url: pack }) });
+    const path = action === 'whoami' ? 'whoami' : `image_pack/${action === 'list' ? 'list' : 'import'}`;
+    const query = new URLSearchParams({ user_id: user, ...(pack && { pack_url: pack }), ...(login && { login_id: login }) });
     const child = execFile('/usr/bin/podman', ['exec', '-i', container, '/usr/bin/curl', '-q', '--silent', '--fail',
-      '--noproxy', '*', '--max-time', '65', '--header', '@-', '--request', action === 'list' ? 'GET' : 'POST',
-      `http://127.0.0.1:${port}/_matrix/provision/v3/image_pack/${path}?${query}`],
+      '--noproxy', '*', '--max-time', action === 'import' ? '65' : '15', '--header', '@-',
+      '--request', action === 'import' ? 'POST' : 'GET', `http://127.0.0.1:${port}/_matrix/provision/v3/${path}?${query}`],
     { timeout: 68000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout) => {
       if (error) return failed();
       try { resolve(JSON.parse(stdout)); } catch { failed(); }
@@ -42,44 +42,64 @@ function metadata(row) {
   return { id, kind, url: bridged.url, name: text(row.display_name, 150) || id };
 }
 
-export async function openLinePacks({ file, scope, user, bot, bridge, query }) {
-  let records = {};
+export async function openLinePacks({ file, scope, user, bot, bridge, query, verifyLogin = false, spaces = () => [], now = Date.now }) {
+  let records = {}, pending = {}, savedLogin = '', login;
   try {
     const saved = JSON.parse(await readFile(file, 'utf8'));
-    if (saved.scope === scope) records = saved.records;
+    if (saved.scope === scope) ({ records = {}, pending = {}, login: savedLogin = '' } = saved);
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  let catalog = new Map(), expires = 0, listing, importing;
+  let catalog = new Map(), expires = 0, listing, importing, nextInventory = 0, available = false;
   const reading = new Map();
   async function owned() {
-    if (Date.now() >= expires) {
+    if (now() >= expires) {
       listing ??= (async () => {
-        const result = await bridge('list');
+        if (verifyLogin) {
+          const current = await bridgeLogin();
+          if (current.id !== savedLogin) {
+            await write(!savedLogin && current.room ? Object.fromEntries(Object.entries(records).filter(([, r]) =>
+              r.room === current.room)) : {}, {}, current.id);
+            catalog = new Map();
+          }
+          login = current;
+        }
+        const result = await bridge('list', undefined, login?.id);
         if (!Array.isArray(result)) throw problem(503, 'Invalid LINE pack catalog.');
         catalog = new Map(result.slice(0, maxPacks).map(metadata).filter(Boolean).map(pack => [pack.id, pack]));
-        expires = Date.now() + 5 * 60_000;
+        available = true;
+        expires = now() + 5 * 60_000;
       })().finally(() => { listing = undefined; });
       await listing;
     }
     return catalog;
   }
-  async function write(next) {
+  async function bridgeLogin() {
+    const result = await bridge('whoami');
+    const entry = result?.logins?.length === 1 ? result.logins[0] : undefined;
+    if (result?.bridge_bot !== bot || typeof entry?.id !== 'string' || !entry.id || entry.id.length > 256 ||
+        (entry.space_room && !valid(spaceId, entry.space_room))) throw problem(403, 'Expected one verified LINE bridge login.');
+    return { id: entry.id, room: entry.space_room };
+  }
+  async function write(next, queued = pending, loginId = savedLogin) {
     const temp = `${file}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temp, JSON.stringify({ scope, records: next }), { mode: 0o600, flag: 'wx', flush: true });
+      await writeFile(temp, JSON.stringify({ scope, login: loginId, records: next, pending: queued }), { mode: 0o600, flag: 'wx', flush: true });
       await rename(temp, file);
       records = next;
+      pending = queued;
+      savedLogin = loginId;
     } finally { await rm(temp, { force: true }); }
   }
-  async function readAssets(id) {
-    if (!valid(packId, id)) throw problem(400, 'Invalid LINE pack.');
-    const receipt = records[id];
-    if (!receipt) throw problem(404, 'Import this LINE pack first.');
-    const state = `/rooms/${encodeURIComponent(receipt.room)}/state`;
+  async function privateState(room) {
+    const state = `/rooms/${encodeURIComponent(room)}/state`;
     const [create, rules, members] = await Promise.all([query(`${state}/m.room.create/`), query(`${state}/m.room.join_rules/`),
-      query(`/rooms/${encodeURIComponent(receipt.room)}/joined_members`)]);
+      query(`/rooms/${encodeURIComponent(room)}/joined_members`)]);
     const joined = Object.keys(members?.joined ?? {});
     if (create?.type !== 'm.space' || !privateSpace.has(rules?.join_rule) || joined.length !== 2 ||
         !joined.includes(user) || !joined.includes(bot)) throw problem(403, 'LINE pack space is not private.');
+    return state;
+  }
+  async function readReceipt(id, receipt) {
+    const state = await privateState(receipt.room);
     const items = new Map();
     for (const key of receipt.keys) {
       const result = await query(`${state}/m.room.image_pack/${encodeURIComponent(key)}`);
@@ -93,10 +113,101 @@ export async function openLinePacks({ file, scope, user, bot, bridge, query }) {
     return items;
   }
   async function assets(id) {
-    if (!reading.has(id)) reading.set(id, readAssets(id).finally(() => reading.delete(id)));
+    if (!valid(packId, id)) throw problem(400, 'Invalid LINE pack.');
+    if ((verifyLogin && !login) || !records[id]) throw problem(404, 'LINE pack is not ready.');
+    if (!reading.has(id)) reading.set(id, readReceipt(id, records[id]).finally(() => reading.delete(id)));
     return reading.get(id);
   }
+  const keyPattern = /^line_[a-zA-Z0-9]+(?:\.[0-9]{3})?$/u;
+  async function verifyDestination() {
+    if (!verifyLogin) return;
+    const current = await bridgeLogin();
+    if (current.id !== login?.id) {
+      login = undefined;
+      available = false;
+      expires = 0;
+      throw problem(403, 'LINE login changed.');
+    }
+    // The bridge creates new personal Spaces as private. If one already
+    // exists, verify that exact destination *before* writing any artwork.
+    if (current.room) await privateState(current.room);
+    login = current;
+  }
+  async function requestImport(pack) {
+    const result = await bridge('import', pack.url, login?.id);
+    const keys = result?.state_keys ?? [result?.state_key];
+    if (!valid(spaceId, result?.room_id) || (login?.room && result.room_id !== login.room) ||
+        !Array.isArray(keys) || !keys.length || keys.length > 16 ||
+        !keys.every(key => valid(keyPattern, key) && key.length <= 100)) throw problem(503, 'Invalid LINE pack receipt.');
+    return { room: result.room_id, keys, pack };
+  }
+  async function reconcile(pack) {
+    const candidates = verifyLogin ? (login?.room ? [login.room] : []) : [...Object.values(records).map(r => r.room), ...spaces()];
+    for (const room of new Set(candidates)) {
+      let events;
+      try { events = await query(await privateState(room)); }
+      catch (error) {
+        if (error.status !== 403 && error.status !== 404) throw error;
+        continue;
+      }
+      if (!Array.isArray(events)) throw problem(503, 'LINE pack state unavailable.');
+      const base = `line_${pack.id.slice(pack.kind.length + 1)}`;
+      const parts = events.filter(event => event.type === 'm.room.image_pack' && event.sender === bot &&
+        metadata(event.content?.pack)?.id === pack.id && valid(keyPattern, event.state_key) &&
+        (event.state_key === base || event.state_key.startsWith(base + '.')));
+      const root = parts.find(event => event.state_key === base);
+      if (!root) continue;
+      const count = root.content['fi.mau.combined_pack_count'] ?? 1;
+      if (!Number.isInteger(count) || count < 1 || count > 16) continue;
+      const keys = Array.from({ length: count }, (_, i) => i ? `${base}.${String(i).padStart(3, '0')}` : base);
+      if (keys.every(key => parts.some(event => event.state_key === key))) return { room, keys, pack };
+    }
+  }
+  function listingView(packs, inventoryAvailable, progress) {
+    for (const [id, { pack }] of Object.entries(records)) if (!packs.has(id)) packs.set(id, pack);
+    return { packs: [...packs.values()].sort((a, b) => a.name.localeCompare(b.name)).map(({ id, kind, name }) =>
+      ({ id, kind, name, imported: Object.hasOwn(records, id), ...(progress && {
+        status: records[id] ? 'ready' : pending[id] ? 'retrying' : inventoryAvailable ? 'pending' : 'unavailable',
+      }) })), available: inventoryAvailable };
+  }
   return {
+    account() { return verifyLogin ? login?.id : user; },
+    catalog() { return listingView(new Map(catalog), available, true); },
+    // A single provisioning lane persists intent before calling the bridge.
+    // On restart, recover complete bot-authored state before retrying a POST.
+    // @relation(RF-SW-MESS-020, scope=line, role=Implementation)
+    async provision() {
+      if (importing) return false;
+      importing = true;
+      try {
+        if (now() >= expires && now() >= nextInventory) {
+          nextInventory = now() + 30_000;
+          try { await owned(); } catch (error) {
+            available = false;
+            if (error.status === 403) login = undefined;
+          }
+        }
+        if (!available) return false;
+        const pack = [...catalog.values()].find(({ id }) => !records[id] && (pending[id]?.due ?? 0) <= now());
+        if (!pack || Object.keys(records).length >= maxPacks) return false;
+        const old = pending[pack.id];
+        const attempts = (old?.attempts ?? 0) + 1;
+        const queued = { ...pending, [pack.id]: { ...old, attempts, due: now() + Math.min(300_000, 3000 * 2 ** Math.min(attempts, 7)) } };
+        await write(records, queued);
+        try {
+          await verifyDestination();
+          let receipt = old?.receipt ?? (old && await reconcile(pack));
+          if (!receipt) {
+            receipt = await requestImport(pack);
+            await write(records, { ...queued, [pack.id]: { ...queued[pack.id], receipt } });
+          }
+          if (!(await readReceipt(pack.id, receipt)).size) return false;
+          delete queued[pack.id];
+          await write({ ...records, [pack.id]: receipt }, queued);
+          return true;
+        } catch { return false; }
+      } finally { importing = false; }
+    },
     async list() {
       // Imported packs remain usable if LINE inventory is temporarily unavailable.
       let available = true, packs;
@@ -104,9 +215,7 @@ export async function openLinePacks({ file, scope, user, bot, bridge, query }) {
         if (!Object.keys(records).length) throw error;
         available = false; packs = new Map();
       }
-      for (const [id, { pack }] of Object.entries(records)) if (!packs.has(id)) packs.set(id, pack);
-      return { packs: [...packs.values()].sort((a, b) => a.name.localeCompare(b.name)).map(({ id, kind, name }) =>
-        ({ id, kind, name, imported: Object.hasOwn(records, id) })), available };
+      return listingView(packs, available, false);
     },
     async import(id) {
       if (!valid(packId, id)) throw problem(400, 'Invalid LINE pack.');
@@ -119,13 +228,9 @@ export async function openLinePacks({ file, scope, user, bot, bridge, query }) {
         const pack = catalog.get(id);
         if (!pack) throw problem(404, 'LINE pack not found in your library.');
         if (Object.keys(records).length >= maxPacks) throw problem(409, 'LINE pack import limit reached.');
-        const result = await bridge('import', pack.url);
-        const keys = result?.state_keys ?? [result?.state_key];
-        if (!valid(spaceId, result?.room_id) || !Array.isArray(keys) || !keys.length || keys.length > 16 ||
-            !keys.every(key => typeof key === 'string' && /^line_[a-zA-Z0-9]+(?:\.[0-9]{3})?$/u.test(key) && key.length <= 100)) {
-          throw problem(503, 'Invalid LINE pack receipt.');
-        }
-        await write({ ...records, [id]: { room: result.room_id, keys, pack } });
+        await verifyDestination();
+        const receipt = await requestImport(pack);
+        await write({ ...records, [id]: receipt });
         return { imported: true };
       } finally { importing = false; }
     },

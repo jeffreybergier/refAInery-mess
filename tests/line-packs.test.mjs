@@ -46,6 +46,73 @@ test('imports only owned packs, saves a private state receipt and resolves only 
   await assert.rejects(reopened.assets(owned[0].id), { status: 403 });
 });
 
+test('background provisioning resumes an uncertain import and discovers both pack kinds', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-pack-auto-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sticker = { ...meta, usage: ['sticker'], 'fi.mau.bridged_pack': { network: 'line', url: 'https://store.line.me/stickershop/product/12' } };
+  const path = `/rooms/${encodeURIComponent(room)}/state`;
+  const images = { bear: { url: 'mxc://matrix.test/bear' } };
+  let now = 1000, inventory = [sticker], state = [], attempted = [];
+  const options = { file: join(dir, 'packs.json'), scope: 'account', user, bot, now: () => now, spaces: () => [room],
+    async bridge(action, url) {
+      if (action === 'list') return inventory;
+      attempted.push(url);
+      const pack = url.endsWith('/12') ? sticker : meta, state_key = url.endsWith('/12') ? 'line_12' : 'line_abcd1234';
+      state.push({ type: 'm.room.image_pack', sender: bot, state_key, content: { pack, images } });
+      if (pack === sticker) throw new Error('response lost after the bridge wrote state');
+      return { room_id: room, state_keys: [state_key] };
+    },
+    async query(route) {
+      if (route.endsWith('/joined_members')) return { joined: { [user]: {}, [bot]: {} } };
+      if (route.endsWith('/m.room.create/')) return { type: 'm.space' };
+      if (route.endsWith('/m.room.join_rules/')) return { join_rule: 'invite' };
+      if (route === path) return state;
+      return state.find(event => route.endsWith('/' + event.state_key))?.content;
+    },
+  };
+  let packs = await openLinePacks(options);
+  await packs.provision();
+  assert.deepEqual((await packs.list()).packs.map(p => p.imported), [false]);
+  now += 600_000;
+  inventory = [sticker, meta];
+  packs = await openLinePacks(options);
+  await packs.provision();
+  await packs.provision();
+  assert.deepEqual((await packs.list()).packs.map(p => [p.id, p.imported]).sort(),
+    [['emoji-abcd1234', true], ['sticker-12', true]]);
+  assert.deepEqual(attempted.sort(), [url, sticker['fi.mau.bridged_pack'].url].sort());
+  assert.deepEqual((await packs.assets('emoji-abcd1234')).assets.map(p => p.id), ['bear']);
+});
+
+test('automatic import refuses to write into a non-private bridge destination', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-pack-destination-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let now = 1000, isPrivate = false, writes = 0;
+  const packs = await openLinePacks({ file: join(dir, 'packs.json'), scope: 'account', user, bot, verifyLogin: true, now: () => now,
+    async bridge(action, pack, login) {
+      if (action === 'whoami') return { bridge_bot: bot, logins: [{ id: 'exact-login', space_room: room }] };
+      assert.equal(login, 'exact-login');
+      if (action === 'list') return [meta];
+      writes++;
+      return { room_id: room, state_keys: ['line_abcd1234'] };
+    },
+    async query(path) {
+      if (path.endsWith('/joined_members')) return { joined: { [user]: {}, [bot]: {} } };
+      if (path.endsWith('/m.room.create/')) return { type: 'm.space' };
+      if (path.endsWith('/m.room.join_rules/')) return { join_rule: isPrivate ? 'invite' : 'public' };
+      if (path.endsWith('/state')) return [];
+      return { pack: meta, images: { bear: { url: 'mxc://matrix.test/bear' } } };
+    },
+  });
+  assert.equal(await packs.provision(), false);
+  assert.equal(writes, 0);
+  assert.equal(packs.catalog().packs[0].imported, false);
+  isPrivate = true;
+  now += 10_000;
+  assert.equal(await packs.provision(), true);
+  assert.equal(writes, 1);
+});
+
 test('rich send keeps text in order and only emits HTML escaped assets from the pack resolver', async () => {
   const asset = { pack: 'emoji-abcd1234', asset: 'bear' };
   const resolve = async (pack, id, kind) => {
@@ -95,11 +162,15 @@ test('Matrix sends exactly one rich payload to the trusted LINE room, never to a
   });
   t.after(() => reader.close());
   await reader.sync();
-  const list = await reader.pack('list', { id: line });
-  assert.equal(list.packs.length, 2);
+  const scope = reader.list().conversations.find(row => row.id === line).packScope;
+  assert.match(scope, /^line-[a-f0-9]{64}$/);
+  assert.equal(await reader.provisionPacks(), true);
+  assert.equal(await reader.provisionPacks(), true);
+  const list = await reader.pack('list', { id: scope });
+  assert.equal(list.packs.filter(pack => pack.imported).length, 2);
   await assert.rejects(reader.pack('list', { id: fake }), { status: 403 });
-  await reader.pack('import', { id: line, pack: 'sticker-12' });
-  await reader.pack('import', { id: line, pack: 'emoji-abcd1234' });
+  await assert.rejects(reader.pack('list', { id: `line-${'f'.repeat(64)}` }), { status: 403 });
+  await assert.rejects(reader.pack('import', { id: scope, pack: 'sticker-12' }), { status: 403 });
   const request = { id: line, text: '', operationId: `${Date.now()}-${randomUUID()}`, artwork: [{ pack: 'sticker-12', asset: 'bear' }] };
   assert.equal((await reader.send(request)).status, 'matrix-accepted');
   await reader.send(request);

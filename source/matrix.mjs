@@ -45,6 +45,11 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   // A protocol shared by several configured accounts is not enough to label a room.
   const labels = new Map();
   for (const source of sources) labels.set(source.protocol, labels.has(source.protocol) ? null : source);
+  function packScope() {
+    const login = packs?.account();
+    return login && `line-${createHash('sha256').update(JSON.stringify([base, sendUser, linePacks.bot, login,
+      sources.filter(source => source.provider === 'line')])).digest('hex')}`;
+  }
   const empty = () => ({ scope, since: null, rooms: {}, invites: {}, updatedAt: null });
   let snapshot = empty(), available = false;
   try {
@@ -95,7 +100,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       historyRevision: room.historyRevision ?? 0,
       ...(room.lastMessageAt > 0 ? { timestamp: room.lastMessageAt } : {}),
       ...(room.readEvent ? { readEvent: room.readEvent } : {}),
-      ...(packs && isLine(room) ? { sendArtwork: canSend(room) } : {}),
+      ...(packs && isLine(room) ? { sendArtwork: canSend(room) && !!packScope(), packScope: packScope() } : {}),
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
   }
 
@@ -139,7 +144,8 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
     if (linePacks) {
       if (typeof linePacks.bot !== 'string' || !userId.test(linePacks.bot) || linePacks.bot === sendUser) throw new Error('Invalid LINE bridge identity.');
-      packs = await openLinePacks({ file: packsFile, scope, user: sendUser, bot: linePacks.bot, query,
+      packs = await openLinePacks({ file: packsFile, scope, user: sendUser, bot: linePacks.bot, query, verifyLogin: !packBridge,
+        spaces: () => Object.keys(snapshot.rooms).filter(id => snapshot.rooms[id].space),
         bridge: packBridge ?? linePackBridge(linePacks, sendUser, token) });
     }
     outbox = openOutbox(outboxFile, {
@@ -315,7 +321,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     finally { downloads--; }
   }
   function requirePacks(id) {
-    if (typeof id !== 'string' || !roomId.test(id) || !packs || !canSend(snapshot.rooms[id]) || !isLine(snapshot.rooms[id])) {
+    if (typeof id !== 'string' || !roomId.test(id) || !packs?.account() || !canSend(snapshot.rooms[id]) || !isLine(snapshot.rooms[id])) {
       throw problem(403, 'LINE packs unavailable in this conversation.');
     }
   }
@@ -330,15 +336,21 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         body: { 'm.read': event, 'm.read.private': event, 'm.fully_read': event } });
       return { id, event };
     },
+    async provisionPacks() { return !!(packs && available && await packs.provision()); },
     async pack(action, { id, pack, asset }) {
-      requirePacks(id);
-      if (action === 'list') return packs.list();
+      const account = typeof id === 'string' && id.startsWith('line-');
+      const check = () => {
+        if (!account) return requirePacks(id);
+        if (!available || id !== packScope() || action === 'import') throw problem(403, 'LINE pack account unavailable.');
+      };
+      check();
+      if (action === 'list') return packs.catalog();
       if (action === 'assets') return packs.assets(pack);
-      if (action === 'import') return packs.import(pack);
+      if (action === 'import') throw problem(403, 'LINE packs are imported automatically.');
       if (action === 'media') return download(async () => {
         const { url, name } = await packs.resolve(pack, asset);
         return { ref: refFor(url), kind: 'sticker', name };
-      }, () => requirePacks(id));
+      }, check);
       throw problem(400, 'Invalid LINE pack operation.');
     },
     // @relation(RF-SW-MESS-015, scope=range_start, role=Implementation)

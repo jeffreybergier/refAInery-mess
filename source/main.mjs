@@ -141,6 +141,15 @@ try {
       }
       if (!stopping) await delay(3000);
     }
+  })(), (async () => {
+    // Provisioning can take much longer than a Matrix poll. It must never
+    // block message sync, module RPCs, or the independent send outbox.
+    while (!stopping) {
+      try {
+        if (await reader.provisionPacks()) publishChange?.({});
+      } catch { console.error('MESS LINE pack progress could not be saved; retrying.'); }
+      if (!stopping) await delay(3000);
+    }
   })()]);
   reader.close();
 } catch (error) {
