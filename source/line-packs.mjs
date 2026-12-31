@@ -252,7 +252,7 @@ export function validateArtwork(selection, text) {
   let previous = 0;
   for (const part of selection) {
     if (!part || !valid(packId, part.pack) || !valid(assetId, part.asset)) throw problem(400, 'Invalid artwork selection.');
-    if (part.pack.startsWith('sticker-')) {
+    if (part.pack.startsWith('sticker-') || part.at === undefined) {
       if (selection.length !== 1 || text !== '' || Object.keys(part).length !== 2) throw problem(400, 'Send stickers separately.');
     } else if (Object.keys(part).length !== 3 || !Number.isInteger(part.at) || part.at < previous || part.at > text.length ||
         !text.slice(0, part.at).isWellFormed()) throw problem(400, 'Invalid emoji position.');
@@ -263,8 +263,13 @@ export function validateArtwork(selection, text) {
 
 const escape = value => value.replace(/[&<>"']/gu, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 const html = value => escape(value).replace(/\n/gu, '<br>');
-export async function artworkPayload(text, selection, resolve) {
+export async function artworkPayload(text, selection, resolve, mode = 'line') {
   if (!selection) return { type: 'm.room.message', content: { msgtype: 'm.text', body: text } };
+  if (mode === 'image') {
+    const { pack, asset } = selection[0];
+    const { url } = await resolve(pack, asset, pack.startsWith('emoji-') ? 'emoji' : 'sticker');
+    return { type: 'm.room.message', content: { msgtype: 'm.image', body: 'artwork.png', url, info: { mimetype: 'image/png' } } };
+  }
   if (selection[0].pack.startsWith('sticker-')) {
     const { pack, asset } = selection[0];
     const { name, url } = await resolve(pack, asset, 'sticker');

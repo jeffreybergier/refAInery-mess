@@ -132,22 +132,24 @@ test('rich send keeps text in order and only emits HTML escaped assets from the 
   assert.equal(sticker.content.url, 'mxc://matrix.test/bear');
 });
 
-test('Matrix sends exactly one rich payload to the trusted LINE room, never to a lookalike', async t => {
+test('Matrix sends native LINE artwork or standalone iMessage images, never to a LINE lookalike', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-artwork-send-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const line = '!line:matrix.test', fake = '!fake:matrix.test';
   const sticker = { display_name: 'Stamps', usage: ['sticker'], 'fi.mau.bridged_pack': { network: 'line', url: 'https://store.line.me/stickershop/product/12' } };
   const sends = [];
-  const bridge = sender => ({ state: { events: [{ type: 'm.bridge', state_key: 'line', sender,
-    content: { protocol: { id: 'line' }, channel: { id: 'target' } } }] } });
+  const apple = '!apple:matrix.test';
+  const bridge = (sender, protocol = 'line') => ({ state: { events: [{ type: 'm.bridge', state_key: 'line', sender,
+    content: { protocol: { id: protocol }, channel: { id: 'target' } } }] } });
   const reader = await openMatrixReader({ base: 'http://127.0.0.1:18000', token: 'private', sendUser: user, sendText: true,
     stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'outbox.db'), packsFile: join(dir, 'packs.json'),
-    linePacks: { bot }, sources: [{ provider: 'line', account: 'primary', protocol: 'line' }],
+    linePacks: { bot }, sources: [{ provider: 'line', account: 'primary', protocol: 'line' },
+      { provider: 'imessage', account: 'primary', protocol: 'imessage' }],
     packBridge: async (action, url) => action === 'list' ? [sticker, meta] : { room_id: room, state_keys: [url.endsWith('/12') ? 'line_12' : 'line_abcd1234'] },
     async fetch(url, options) {
       const path = decodeURIComponent(url.pathname);
       if (path.endsWith('/whoami')) return Response.json({ user_id: user });
-      if (path.endsWith('/sync')) return Response.json({ next_batch: '1', rooms: { join: { [line]: bridge(bot), [fake]: bridge(user) } } });
+      if (path.endsWith('/sync')) return Response.json({ next_batch: '1', rooms: { join: { [line]: bridge(bot), [fake]: bridge(user), [apple]: bridge('@apple:matrix.test', 'imessage') } } });
       if (options.method === 'PUT') {
         sends.push([path, JSON.parse(options.body)]);
         return Response.json({ event_id: '$sent' });
@@ -179,7 +181,25 @@ test('Matrix sends exactly one rich payload to the trusted LINE room, never to a
     artwork: [{ pack: 'emoji-abcd1234', asset: 'bear', at: 7 }] };
   await assert.rejects(reader.send({ ...emoji, id: fake }), { status: 403 });
   assert.equal((await reader.send(emoji)).status, 'matrix-accepted');
-  assert.equal(sends.length, 2);
+  const dest = reader.list().conversations.find(row => row.id === apple);
+  assert.equal(dest.provider, 'imessage');
+  assert.equal(dest.packScope, scope);
+  await assert.rejects(reader.send({ ...request, id: fake, operationId: `${Date.now()}-${randomUUID()}` }), { status: 403 });
+  await assert.rejects(reader.send({ ...request, artwork: [{ pack: 'emoji-abcd1234', asset: 'bear' }],
+    operationId: `${Date.now()}-${randomUUID()}` }), { status: 403 });
+  assert.equal(dest.artworkMode, 'image');
+  await assert.rejects(reader.send({ ...emoji, id: apple, operationId: `${Date.now()}-${randomUUID()}` }), { status: 403 });
+  for (const pack of ['sticker-12', 'emoji-abcd1234']) {
+    const image = { id: apple, text: '', operationId: `${Date.now()}-${randomUUID()}`, artwork: [{ pack, asset: 'bear' }] };
+    await reader.send(image);
+    await reader.send(image);
+    const [path, body] = sends.at(-1);
+    assert.ok(path.includes(`/rooms/${apple}/send/m.room.message/`));
+    assert.equal(body.msgtype, 'm.image');
+    assert.equal(body.url, 'mxc://matrix.test/bear');
+    assert.equal(body.info.mimetype, 'image/png');
+  }
+  assert.equal(sends.length, 4);
   assert.match(sends[0][0], /\/rooms\/!line:matrix.test\/send\/m.sticker\//u);
   assert.equal(sends[0][1].url, 'mxc://matrix.test/bear');
   assert.match(sends[1][0], /\/rooms\/!line:matrix.test\/send\/m.room.message\//u);

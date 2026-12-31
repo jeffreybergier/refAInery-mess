@@ -94,9 +94,14 @@ response. MESS runs bounded `podman exec` calls and never passes the Matrix
 token via a command-line argument. Artwork is read only from the verified
 account's invite-only Space joined by that account and the bot. Local receipts
 contain Matrix state references, not image bytes. Authorized HELM clients sync
-one catalog per verified account. The picker still appears only in eligible
-LINE rooms. Neither import nor selecting artwork sends a chat message: sending
-still requires an explicit **Send**.
+one catalog per verified account. Writable rooms advertise `artworkMode`:
+`line` for the verified bridge (native sticker events and inline emoji),
+`image` for other eligible chats (one sticker or emoji with no `at` and
+empty text). Image messages reuse the resolved MXC media as `m.image`;
+there is no client upload or re-encoding. The destination bridge determines
+animation and attachment delivery. A room claiming LINE without the verified
+bot gets neither mode. Import and selection never send a chat message:
+sending still requires an explicit **Send**.
 
 ### Mail through Himalaya
 

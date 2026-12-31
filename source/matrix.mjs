@@ -88,19 +88,28 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const bridges = values(room?.bridges);
     return bridges.length === 1 && !!linePacks && bridges[0].sender === linePacks.bot && labels.get(bridges[0].protocol)?.provider === 'line';
   };
+  // @relation(RF-SW-MESS-021, scope=line, role=Implementation)
+  function artworkMode(room) {
+    if (!packs || !packScope() || !canSend(room)) return null;
+    if (isLine(room)) return 'line';
+    // Never downgrade a room claiming the LINE protocol but lacking its verified bot.
+    if (values(room.bridges).some(b => labels.get(b.protocol)?.provider === 'line')) return null;
+    return 'image';
+  }
   // @relation(RF-SW-MESS-018, scope=line, role=Implementation)
   function view(id, room) {
     if (!visible(room)) return null;
     const bridges = values(room.bridges);
     const bridge = bridges.length === 1 ? bridges[0] : null;
     const label = labels.get(bridge?.protocol);
+    const mode = artworkMode(room);
     return { id, provider: label?.provider ?? 'matrix', account: label?.account ?? 'primary', sendText: canSend(room),
       // Display service only: preserve the provider/account on queued sends.
       ...(bridge?.protocol === 'imessage-sms' ? { service: 'sms' } : {}),
       historyRevision: room.historyRevision ?? 0,
       ...(room.lastMessageAt > 0 ? { timestamp: room.lastMessageAt } : {}),
       ...(room.readEvent ? { readEvent: room.readEvent } : {}),
-      ...(packs && isLine(room) ? { sendArtwork: canSend(room) && !!packScope(), packScope: packScope() } : {}),
+      ...(mode ? { sendArtwork: true, artworkMode: mode, packScope: packScope() } : {}),
       title: room.title || bridge?.title || 'Unnamed conversation', kind: bridge?.kind || 'conversation' };
   }
 
@@ -150,12 +159,21 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     }
     outbox = openOutbox(outboxFile, {
       session, user: sendUser,
-      getTarget: (id, selection) => canSend(snapshot.rooms[id]) && (!selection || (packs && isLine(snapshot.rooms[id]))) ? { id } : null,
+      getTarget(id, selection) {
+        const room = snapshot.rooms[id];
+        if (!selection) return canSend(room) ? { id } : null;
+        const mode = artworkMode(room);
+        if (!mode) return null;
+        const inline = selection[0].at !== undefined;
+        if (mode === 'image' && inline) return null;
+        if (mode === 'line' && !inline && selection[0].pack.startsWith('emoji-')) return null;
+        return { id, mode, scope: packScope() };
+      },
       async dispatch(target, text, operationId, selection) {
         let payload;
         try {
-          payload = await artworkPayload(text, selection, (...args) => packs.resolve(...args));
-          if (selection && (!canSend(snapshot.rooms[target.id]) || !isLine(snapshot.rooms[target.id]))) throw problem(403);
+          payload = await artworkPayload(text, selection, (...args) => packs.resolve(...args), target.mode);
+          if (selection && (artworkMode(snapshot.rooms[target.id]) !== target.mode || packScope() !== target.scope)) throw problem(403);
         } catch (error) { error.definitelyRejected = true; throw error; }
         const event = await query(`/rooms/${encodeURIComponent(target.id)}/send/${payload.type}/${operationId}`, {},
           { method: 'PUT', body: payload.content });
