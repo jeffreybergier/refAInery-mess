@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,7 +14,8 @@ async function fixture(t, respond, account) {
   const dir = await mkdtemp(join(tmpdir(), 'rich-mess-'));
   t.after(() => rm(dir, { force: true, recursive: true }));
   let sync = 0;
-  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18018', token: 'private', stateFile: join(dir, 'state.json'),
+  const displayFile = join(dir, 'display.sqlite');
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18018', token: 'private', stateFile: join(dir, 'state.json'), displayFile,
     sources: [{ provider: 'matrix', account: 'one', sender, protocol: 'matrix' }], async fetch(url, options) {
       assert.equal(url.origin, 'http://127.0.0.1:18018');
       assert.equal(options.headers.Authorization, 'Bearer private');
@@ -26,6 +28,7 @@ async function fixture(t, respond, account) {
       ] } } : { timeline: { events: [{ type: 'm.reaction' }] } } } } });
     } });
   await reader.sync();
+  t.after(() => reader.close());
   return reader;
 }
 
@@ -94,6 +97,31 @@ test('projects ordered inline emoji and resolves only the indexed Matrix image f
   current = event(eventId, content, { unsigned: { redacted_because: {} } });
   await assert.rejects(reader.media(id, eventId, 1), { status: 404 });
   assert.equal(downloads, 1);
+});
+
+test('display renditions coalesce downloads, recheck the event on hits, and leave original reads intact', async t => {
+  let downloads = 0, current = media('m.image');
+  const original = execFileSync('magick', ['-size','1600x800','xc:red','JPEG:-']);
+  const reader = await fixture(t, url => {
+    if (url.pathname.endsWith('/event/%24root')) return Response.json(event(eventId, current));
+    downloads++;
+    return new Response(original, {headers:{'Content-Type':'image/jpeg'}});
+  });
+  const read = () => reader.media(id,eventId,undefined,'helm-v1');
+  const [a,b] = await Promise.all([read(),read()]);
+  assert.equal(downloads,1);
+  assert.equal(a.mime,'image/jpeg');
+  assert.notEqual(a.data,original.toString('base64'));
+  assert.deepEqual(a,b);
+  assert.deepEqual(await read(),a);
+  assert.equal(downloads,1);
+  assert.equal((await reader.media(id,eventId)).data,original.toString('base64'));
+  await assert.rejects(reader.media(id,eventId,undefined,'future'),{status:400});
+  current = media('m.file');
+  await assert.rejects(read(),{status:400});
+  current = {};
+  await assert.rejects(read(),{status:404});
+  assert.equal(downloads,2);
 });
 
 test('limits in-flight media retrievals and releases their slots', async t => {

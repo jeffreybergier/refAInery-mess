@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { openOutbox } from './outbox.mjs';
+import { openDisplayCache } from './display.mjs';
 import { artworkPayload, linePackBridge, openLinePacks } from './line-packs.mjs';
 import { bounded, docFormat, documentPage, nonReady, selectors } from './document-wire.mjs';
 import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, refFor, relation, staleEdit, validEvent, text, problem } from './rich-matrix.mjs';
@@ -31,7 +32,7 @@ export class MatrixIdentityError extends Error {
 }
 
 export async function openMatrixReader({ base, token, sources = [], stateFile, outboxFile, sendUser, sendText = false, waitForMatrix,
-  linePacks, packsFile, packBridge, fetch: request = globalThis.fetch }) {
+  linePacks, packsFile, packBridge, displayFile, fetch: request = globalThis.fetch }) {
   const origin = new URL(base);
   if (origin.origin !== base || origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1') {
     throw new Error('Expected a private IPv4 loopback Matrix origin.');
@@ -335,18 +336,30 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     if (error.status !== 503) throw error;
     return nonReady('unavailable');
   }
+  const display = displayFile && await openDisplayCache(displayFile);
   let syncing, downloads = 0;
-  async function download(getAttachment, recheck = () => {}) {
+  async function download(getAttachment, recheck, rendition) {
+    if (rendition !== undefined && rendition !== 'helm-v1') throw problem(400);
     if (downloads >= 4) throw problem(503, 'Media downloads are busy.');
     downloads++;
     try {
       const attachment = await getAttachment();
       if (!attachment?.ref) throw problem(404);
       const url = new URL(`/_matrix/client/v1/media/download/${attachment.ref.map(encodeURIComponent).join('/')}`, origin);
-      const response = await request(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
+      const fetchSource = () => request(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000) });
+      const { kind, name } = attachment;
+      if (rendition) {
+        if (!['image','sticker'].includes(kind)) throw problem(400);
+        if (!display) throw problem(503);
+        const { bytes, mime } = await display.get([scope,attachment.ref],kind,
+          async () => mediaBytes(await fetchSource(),true),recheck);
+        recheck();
+        return { data:bytes.toString('base64'), kind, mime, name };
+      }
+      const response = await fetchSource();
       const data = await mediaBytes(response);
       recheck();
-      return { data, kind: attachment.kind, mime: text(response.headers.get('content-type'), 120), name: attachment.name };
+      return { data, kind, mime: text(response.headers.get('content-type'), 120), name };
     } catch (error) { throw error.status ? error : problem(503); }
     finally { downloads--; }
   }
@@ -367,7 +380,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       return { id, event };
     },
     async provisionPacks() { return !!(packs && available && await packs.provision()); },
-    async pack(action, { id, pack, asset }) {
+    async pack(action, { id, pack, asset, rendition }) {
       const account = typeof id === 'string' && id.startsWith('line-');
       const check = () => {
         if (!account) return requirePacks(id);
@@ -380,7 +393,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       if (action === 'media') return download(async () => {
         const { url, name } = await packs.resolve(pack, asset);
         return { ref: refFor(url), kind: 'sticker', name };
-      }, check);
+      }, check, rendition);
       throw problem(400, 'Invalid LINE pack operation.');
     },
     // @relation(RF-SW-MESS-015, scope=range_start, role=Implementation)
@@ -431,7 +444,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     },
     // @relation(RF-SW-MESS-015, scope=range_end)
     // @relation(RF-SW-MESS-014, scope=range_start, role=Implementation)
-    async media(room, id, index) {
+    async media(room, id, index, rendition) {
       if (index !== undefined && !inlineIndex(index)) throw problem(400, 'Invalid media part index.');
       let version;
       return download(async () => {
@@ -440,10 +453,10 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       }, () => {
         visibleRoom(room);
         if (snapshot.rooms[room].historyRevision !== version || snapshot.rooms[room].redactions?.includes(id)) throw problem(404);
-      });
+      }, rendition);
     },
     // @relation(RF-SW-MESS-014, scope=range_end)
-    close() { outbox?.close(); },
+    close() { display?.close(); outbox?.close(); },
     async send(params) {
       if (!outbox) throw problem(403, 'Sending is disabled.');
       return outbox.send(params);

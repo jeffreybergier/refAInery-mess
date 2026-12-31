@@ -53,6 +53,12 @@ content or artwork across a restart. The home/bridge retention policy is
 separate. `REFAINERY_MESS_CONFIG_DIR` and
 `REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
 
+### HELM display images
+
+`mess.media` and the media action of `mess.packs` accept the optional `rendition: "helm-v1"` for images and stickers only. Without it they return the original. The HELM queue drives preparation on first use, including unopened chats. MESS resolves and rechecks the event or pack grant on every read. Concurrent requests for one scoped source share the conversion, not the grant. A successful still is stored in private `display.sqlite` under the MESS state directory. This is a rebuildable cache, not an original archive. Stop MESS before removing it. Monitor its disk usage separately from HELM's device budgets.
+
+On Linux install ImageMagick 7 with JPEG, PNG, WebP, GIF and libheif (HEIC/AVIF) support, and util-linux `prlimit`. The renderer uses `/usr/bin/magick` via `/usr/bin/prlimit` without a shell, limits memory, CPU, files and time, and handles only the first frame of recognized raster inputs. Tests exercise the real codecs. Output is an oriented, stripped JPEG or transparent-capable PNG up to 1024×1024. Missing tools or service failures do not spend a client image attempt. Oversized sources and invalid images report 413 and 422 respectively.
+
 ### Document reads
 
 NOC's existing mail `read`, `thread`, `sync`, and `content` reads and chat

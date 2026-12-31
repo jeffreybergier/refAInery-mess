@@ -105,7 +105,7 @@ export function project(event, members, options = {}) {
   return { ...result, text:preview(result.text), document };
 }
 
-export async function mediaBytes(response) {
+export async function mediaBytes(response, raw = false) {
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw problem(response.status === 404 ? 404 : 503);
@@ -124,7 +124,8 @@ export async function mediaBytes(response) {
       if (length > mediaLimit) throw problem(413, 'Matrix media exceeds the preview limit.');
       parts.push(value);
     }
-    return Buffer.concat(parts, length).toString('base64');
+    const bytes = Buffer.concat(parts, length);
+    return raw ? bytes : bytes.toString('base64');
   } finally { await reader.cancel().catch(() => {}); }
 }
 // @relation(RF-SW-MESS-014, RF-SW-MESS-015, scope=range_end)
