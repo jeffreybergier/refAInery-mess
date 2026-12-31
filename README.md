@@ -86,6 +86,12 @@ Synapse, and the LINE protocol mapped in `sources`, add this optional object to
 
 The LINE appservice must listen on **pod loopback only** with authenticated
 Matrix-token provisioning enabled. Do not publish its provisioning port.
+MESS also uses this verified login to identify your messages from other LINE
+clients. This expects the bridge's `line_{{.}}` username template and a ghost
+ID derived from the LINE login ID. Only rooms with a single LINE mapping
+published by the configured bot qualify. Display names never imply ownership;
+send permissions and outbox reconciliation still use the Matrix account.
+
 MESS verifies the bot and its single LINE login, then automatically provisions
 owned sticker and emoji packs one at a time, independent of any client.
 It refreshes the inventory every five minutes and records progress before

@@ -121,9 +121,12 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     if (withdrawn?.includes(edit?.event_id) && !redacted(edit)) return {...event, [staleEdit]:true};
     return event;
   }
-  function messageFor(event, members, options) {
+  function messageFor(room, event, members, options) {
     const message = project(event, members, options);
-    if (message?.id && identity) message.fromMe = event.sender === identity;
+    if (message?.id && identity) {
+      const ghost = packs?.selfSender();
+      message.fromMe = event.sender === identity || (!!ghost && event.sender === ghost && isLine(snapshot.rooms[room]));
+    }
     return message;
   }
   if (!sendText) {
@@ -153,7 +156,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const session = createHash('sha256').update(JSON.stringify([base, token, sendUser])).digest('hex');
     if (linePacks) {
       if (typeof linePacks.bot !== 'string' || !userId.test(linePacks.bot) || linePacks.bot === sendUser) throw new Error('Invalid LINE bridge identity.');
-      packs = await openLinePacks({ file: packsFile, scope, user: sendUser, bot: linePacks.bot, query, verifyLogin: !packBridge,
+      packs = await openLinePacks({ file: packsFile, scope, user: sendUser, bot: linePacks.bot, query, verifyLogin: true,
         spaces: () => Object.keys(snapshot.rooms).filter(id => snapshot.rooms[id].space),
         bridge: packBridge ?? linePackBridge(linePacks, sendUser, token) });
     }
@@ -277,6 +280,15 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         }
         outbox?.observe(id, joined.timeline?.events ?? []);
       }
+      // Login verification runs independently of /sync. Revisit cached heads
+      // even when no new message arrives after the owner becomes known.
+      const ownerScope = packScope();
+      if (ownerScope) for (const [id, room] of Object.entries(rooms)) {
+        if (!visible(room) || !isLine(room) || room.ownerScope === ownerScope) continue;
+        room.ownerScope = ownerScope;
+        if (!changed.has(id)) room.historyRevision = Math.max(Date.now(), (room.historyRevision ?? 0) + 1);
+        changed.add(id);
+      }
       if (await backfillActivity(rooms)) reset = true;
       const next = { scope, includesReadMarkers: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;
@@ -381,7 +393,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         visibleRoom(room);
         return {document:documentPage(unavailable(error), options)};
       }
-      const message = messageFor(event, undefined, options);
+      const message = messageFor(room, event, undefined, options);
       if (!message) throw problem(404);
       return options.format === docFormat ? bounded(message, message.id ? slots([message]) : []) : message;
     },
@@ -407,7 +419,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         const current = knownRedaction(room,child);
         if (redacted(current) && !(documents && kind === 'thread')) continue;
         if (kind === 'thread') {
-          const message = messageFor(current, undefined, input);
+          const message = messageFor(room, current, undefined, input);
           if (message) items.set(message.id, message);
         } else if (child.type === 'm.reaction' && !Object.hasOwn(child, 'state_key') &&
             typeof child.sender === 'string' && child.sender.length <= 255 && typeof relation(child).key === 'string' && relation(child).key.length <= 255) {
@@ -467,7 +479,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         .map(event => [event.state_key, text(event.content?.displayname, 200)]));
       const messages = new Map();
       for (const event of reply.chunk.slice(0, 30)) {
-        const message = event && (!event.room_id || event.room_id === id) && messageFor(knownRedaction(id,event), members, input);
+        const message = event && (!event.room_id || event.room_id === id) && messageFor(id, knownRedaction(id,event), members, input);
         if (message && !messages.has(message.id)) messages.set(message.id, message);
       }
       const response = { messages:[...messages.values()].reverse(), next:cursorOK(reply.end) && reply.end !== from ? reply.end : null,

@@ -132,6 +132,50 @@ test('rich send keeps text in order and only emits HTML escaped assets from the 
   assert.equal(sticker.content.url, 'mxc://matrix.test/bear');
 });
 
+test('only a verified LINE portal treats the login ghost as self across all message reads', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-line-owner-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const line = '!line:test', fake = '!fake:test', apple = '!apple:test';
+  const ghost = '@line__a__b-1=2f=3d:matrix.test';
+  const portal = (sender, protocol = 'line') => ({ state: { events: [{ type: 'm.bridge', state_key: 'bridge', sender,
+    content: { protocol: { id: protocol }, channel: { id: 'target' } } }] } });
+  const senders = [ghost, '@line_other:matrix.test', user, ghost.replace('matrix.test', 'other.test')];
+  const chunk = senders.map((sender, i) => ({ type: 'm.room.message', event_id: `$msg${i}`, sender, origin_server_ts: 1,
+    content: { msgtype: 'm.text', body: 'hello', 'm.relates_to': { rel_type: 'm.thread', event_id: '$root' } } }));
+  const reader = await openMatrixReader({ base: 'http://127.0.0.1:18000', token: 'private', sendUser: user, sendText: true,
+    stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'outbox.db'), packsFile: join(dir, 'packs.json'),
+    linePacks: { bot }, sources: [{ provider: 'line', account: 'primary', protocol: 'line' }],
+    packBridge: async action => action === 'whoami' ? { bridge_bot: bot, logins: [{ id: 'A_b-1/=' }] } : [],
+    async fetch(url) {
+      const path = decodeURIComponent(url.pathname);
+      if (path.endsWith('/whoami')) return Response.json({ user_id: user });
+      if (path.endsWith('/sync')) return Response.json({ next_batch: '1', rooms: { join: {
+        [line]: portal(bot), [fake]: portal(user), [apple]: portal(bot, 'imessage') } } });
+      if (path.endsWith('/event/$msg0')) return Response.json(chunk[0]);
+      return Response.json({ chunk, state: senders.map(state_key => ({ type: 'm.room.member', state_key, content: { displayname: 'Same' } })) });
+    },
+  });
+  t.after(() => reader.close());
+  await reader.sync();
+  assert.equal((await reader.event(line, '$msg0')).fromMe, false);
+  const revision = id => reader.list().conversations.find(c => c.id === id).historyRevision;
+  const before = revision(line), unrelated = revision(fake);
+  await reader.provisionPacks();
+  assert.equal((await reader.event(line, '$msg0')).fromMe, true);
+  await reader.sync();
+  const after = revision(line);
+  assert.ok(after > before);
+  assert.equal(revision(fake), unrelated);
+  await reader.sync();
+  assert.equal(revision(line), after);
+  for (const id of [line, fake, apple]) {
+    const expected = [id === line, false, true, false];
+    const history = await reader.history(id, undefined, { format: 'doc-v1' });
+    assert.deepEqual(history.messages.reverse().map(m => m.fromMe), expected);
+    assert.deepEqual((await reader.relations(id, '$root', 'thread')).items.map(m => m.fromMe), expected);
+  }
+});
+
 test('Matrix sends native LINE artwork or standalone iMessage images, never to a LINE lookalike', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-artwork-send-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -145,7 +189,8 @@ test('Matrix sends native LINE artwork or standalone iMessage images, never to a
     stateFile: join(dir, 'state.json'), outboxFile: join(dir, 'outbox.db'), packsFile: join(dir, 'packs.json'),
     linePacks: { bot }, sources: [{ provider: 'line', account: 'primary', protocol: 'line' },
       { provider: 'imessage', account: 'primary', protocol: 'imessage' }],
-    packBridge: async (action, url) => action === 'list' ? [sticker, meta] : { room_id: room, state_keys: [url.endsWith('/12') ? 'line_12' : 'line_abcd1234'] },
+    packBridge: async (action, url) => action === 'whoami' ? { bridge_bot: bot, logins: [{ id: 'mine', space_room: room }] } :
+      action === 'list' ? [sticker, meta] : { room_id: room, state_keys: [url.endsWith('/12') ? 'line_12' : 'line_abcd1234'] },
     async fetch(url, options) {
       const path = decodeURIComponent(url.pathname);
       if (path.endsWith('/whoami')) return Response.json({ user_id: user });
@@ -164,9 +209,9 @@ test('Matrix sends native LINE artwork or standalone iMessage images, never to a
   });
   t.after(() => reader.close());
   await reader.sync();
+  assert.equal(await reader.provisionPacks(), true);
   const scope = reader.list().conversations.find(row => row.id === line).packScope;
   assert.match(scope, /^line-[a-f0-9]{64}$/);
-  assert.equal(await reader.provisionPacks(), true);
   assert.equal(await reader.provisionPacks(), true);
   const list = await reader.pack('list', { id: scope });
   assert.equal(list.packs.filter(pack => pack.imported).length, 2);

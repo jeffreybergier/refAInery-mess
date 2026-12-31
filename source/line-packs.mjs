@@ -32,6 +32,19 @@ export function linePackBridge({ container, port }, user, token) {
   });
 }
 
+// The LINE bridge uses the remote login ID as its own ghost's user ID.
+// Match mautrix EncodeUserLocalpart and the deployed line_{{.}} template.
+function lineSender(bot, login) {
+  let local = '@line_';
+  for (const byte of Buffer.from(login)) {
+    const char = String.fromCharCode(byte);
+    if (/[A-Z_]/u.test(char)) local += `_${char.toLowerCase()}`;
+    else if (/[a-z0-9.+-]/u.test(char)) local += char;
+    else local += `=${byte.toString(16).padStart(2, '0')}`;
+  }
+  return local + bot.slice(bot.indexOf(':'));
+}
+
 function metadata(row) {
   const bridged = row?.['fi.mau.bridged_pack'];
   const match = typeof bridged?.url === 'string' && /^https:\/\/store\.line\.me\/(stickershop|emojishop)\/product\/([a-zA-Z0-9]{1,64})$/u.exec(bridged.url);
@@ -77,7 +90,7 @@ export async function openLinePacks({ file, scope, user, bot, bridge, query, ver
     const entry = result?.logins?.length === 1 ? result.logins[0] : undefined;
     if (result?.bridge_bot !== bot || typeof entry?.id !== 'string' || !entry.id || entry.id.length > 256 ||
         (entry.space_room && !valid(spaceId, entry.space_room))) throw problem(403, 'Expected one verified LINE bridge login.');
-    return { id: entry.id, room: entry.space_room };
+    return { id: entry.id, room: entry.space_room, sender: lineSender(bot, entry.id) };
   }
   async function write(next, queued = pending, loginId = savedLogin) {
     const temp = `${file}.${randomUUID()}.tmp`;
@@ -172,6 +185,7 @@ export async function openLinePacks({ file, scope, user, bot, bridge, query, ver
   }
   return {
     account() { return verifyLogin ? login?.id : user; },
+    selfSender() { return login?.sender; },
     catalog() { return listingView(new Map(catalog), available, true); },
     // A single provisioning lane persists intent before calling the bridge.
     // On restart, recover complete bot-authored state before retrying a POST.
