@@ -112,6 +112,42 @@ test('backfills existing quiet rooms without discarding their sync position', as
   assert.deepEqual(historyReads, [[apple, 1], [line, 1], [apple, 2]]);
 });
 
+test('public receipt-only sync moves one reader per scope without changing history', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mess-positions-'));
+  t.after(() => rm(dir, { recursive:true, force:true }));
+  const me='@me:test', peer='@ken:test', stateFile=join(dir,'state');
+  let content = { '$a': { 'm.read': { [me]:{ts:1}, [peer]:{ts:2}, '@linebot:test':{ts:3} },
+    'm.read.private': { '@private:test':{ts:4} } } };
+  const options={base:'http://127.0.0.1:18008',token:'fixture',stateFile,fetch:async url => {
+    if (url.pathname.endsWith('/whoami')) return Response.json({user_id:me});
+    assert.deepEqual(JSON.parse(url.searchParams.get('filter')).room.ephemeral.types,['m.receipt']);
+    return Response.json({next_batch:'pos',rooms:{join:{[line]:{
+      state:{events:[{type:'m.room.member',state_key:peer,content:{membership:'join',displayname:'Ken'}}]},
+      ephemeral:{events:[{type:'m.receipt',content}]}}}}});
+  }};
+  const reader=await openMatrixReader(options);
+  await reader.sync();
+  const first=reader.list().conversations[0];
+  assert.deepEqual(first.receipts,[{reader:peer,name:'Ken',event:'$a',scope:''}]);
+  content={'$b':{'m.read':{[peer]:{ts:5}}},'$c':{'m.read':{[peer]:{thread_id:'$root',ts:6}}}};
+  assert.ok(await reader.sync());
+  const next=reader.list().conversations[0];
+  assert.equal(next.historyRevision,first.historyRevision);
+  assert.ok(next.receiptRevision>first.receiptRevision);
+  assert.deepEqual(next.receipts.map(r=>r.event),['$b','$c']);
+  assert.equal(await reader.sync(),null);
+  content={'$bad':{'m.read':{[peer]:{thread_id:'invalid'}}}};
+  await reader.sync();
+  const reopened=await openMatrixReader(options);
+  assert.deepEqual(reopened.list().conversations[0].receipts,next.receipts);
+  content={'$bad':{'m.read':{[peer]:{ts:'bad'}}}};
+  await reopened.sync();
+  assert.deepEqual(reopened.list().conversations[0].receipts,next.receipts);
+  content={'$d':{'m.read':{[peer]:{ts:8,thread_id:'main'}}}};
+  await reopened.sync();
+  assert.deepEqual(reopened.list().conversations[0].receipts.map(r=>r.scope),['','$root','main']);
+});
+
 test('only explicit Read advances both receipts and the synced marker for the exact room event', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-receipts-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

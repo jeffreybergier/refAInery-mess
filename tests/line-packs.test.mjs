@@ -150,7 +150,8 @@ test('only a verified LINE portal treats the login ghost as self across all mess
       const path = decodeURIComponent(url.pathname);
       if (path.endsWith('/whoami')) return Response.json({ user_id: user });
       if (path.endsWith('/sync')) return Response.json({ next_batch: '1', rooms: { join: {
-        [line]: portal(bot), [fake]: portal(user), [apple]: portal(bot, 'imessage') } } });
+        [line]: {...portal(bot),ephemeral:{events:[{type:'m.receipt',content:{'$msg0':{'m.read':{
+          [ghost]:{},[bot]:{},[user]:{},[senders[1]]:{} }}}}]}}, [fake]: portal(user), [apple]: portal(bot, 'imessage') } } });
       if (path.endsWith('/event/$msg0')) return Response.json(chunk[0]);
       return Response.json({ chunk, state: senders.map(state_key => ({ type: 'm.room.member', state_key, content: { displayname: 'Same' } })) });
     },
@@ -160,10 +161,13 @@ test('only a verified LINE portal treats the login ghost as self across all mess
   assert.equal((await reader.event(line, '$msg0')).fromMe, false);
   const revision = id => reader.list().conversations.find(c => c.id === id).historyRevision;
   const before = revision(line), unrelated = revision(fake);
+  const positions = () => reader.list().conversations.find(c => c.id === line).receipts;
+  assert.equal(positions(),undefined,'unverified identity cannot certify an empty snapshot');
   await reader.provisionPacks();
   assert.equal((await reader.event(line, '$msg0')).fromMe, true);
   await reader.sync();
   const after = revision(line);
+  assert.deepEqual(positions().map(r=>r.reader),[senders[1]]);
   assert.ok(after > before);
   assert.equal(revision(fake), unrelated);
   await reader.sync();

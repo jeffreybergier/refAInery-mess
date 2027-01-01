@@ -7,7 +7,7 @@ import { bounded, docFormat, documentPage, nonReady, selectors } from './documen
 import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, refFor, relation, staleEdit, validEvent, text, problem } from './rich-matrix.mjs';
 
 const route = '/_matrix/client/v3';
-const stateTypes = ['m.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
+const stateTypes = ['m.room.member', 'm.bridge', 'm.room.name', 'm.room.create', 'm.room.encryption'];
 const roomId = /^![^\s/]{1,500}$/u;
 const cursorOK = value => typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(value);
 const values = object => Object.values(object ?? {});
@@ -56,7 +56,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   try {
     const saved = JSON.parse(await readFile(stateFile, 'utf8'));
     // A cursor from the old filter would omit pre-existing read markers.
-    if (saved.scope === scope && saved.includesReadMarkers && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
+    if (saved.scope === scope && saved.includesPublicPositions && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
   async function imageReply(response) {
@@ -124,6 +124,32 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     return 'image';
   }
   // @relation(RF-SW-MESS-018, scope=line, role=Implementation)
+  function remote(room, reader) {
+    return identity && reader !== identity && reader !== linePacks?.bot &&
+      !/^@(line|imessage)bot:/.test(reader) && !values(room.bridges).some(b => b.sender === reader || b.bot === reader) &&
+      !(isLine(room) && (!packs?.selfSender() || reader === packs.selfSender()));
+  }
+  function positions(room) {
+    return Object.values(room.positions ?? {}).filter(r => remote(room,r.reader)).map(r =>
+      ({...r, name:room.members?.[r.reader] || r.reader}));
+  }
+  function mergePositions(roomKey, room, events) {
+    // /sync is serialized. The cursor, not opaque event IDs or wall clocks, orders updates.
+    for (const event of Array.isArray(events) ? events : []) {
+      if (event?.type !== 'm.receipt' || (event.room_id && event.room_id !== roomKey)) continue;
+      for (const [id,types] of Object.entries(event.content ?? {})) {
+        if (!validEvent(id) || Buffer.byteLength(id)>1024) continue;
+        for (const [reader,meta] of Object.entries(types?.['m.read'] ?? {})) {
+          if (!userId.test(reader) || Buffer.byteLength(reader)>255 || reader === identity ||
+              !meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
+          if (meta.ts !== undefined && (!Number.isSafeInteger(meta.ts) || meta.ts < 0)) continue;
+          const scope = meta.thread_id === undefined ? '' : meta.thread_id;
+          if (meta.thread_id !== undefined && scope !== 'main' && (!validEvent(scope) || Buffer.byteLength(scope)>1024)) continue;
+          (room.positions ??= {})[JSON.stringify([reader,scope])] = {reader,event:id,scope};
+        }
+      }
+    }
+  }
   function view(id, room) {
     if (!visible(room)) return null;
     const bridges = values(room.bridges);
@@ -135,6 +161,11 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       // Display service only: preserve the provider/account on queued sends.
       ...(bridge?.protocol === 'imessage-sms' ? { service: 'sms' } : {}),
       historyRevision: room.historyRevision ?? 0,
+      // An incomplete identity probe must not erase a client's last confirmed positions.
+      ...(identity && (!isLine(room) || packs?.selfSender()) && {
+        receiptRevision: room.receiptRevision ?? 0, receipts: positions(room),
+        receiptGroup: bridge?.kind === 'group' || (!bridge?.kind && Object.keys(room.members ?? {}).filter(u => remote(room,u)).length > 1),
+      }),
       ...(room.lastMessageAt > 0 ? { timestamp: room.lastMessageAt } : {}),
       ...(room.readEvent ? { readEvent: room.readEvent } : {}),
       ...(mode ? { sendArtwork: true, artworkMode: mode, packScope: packScope() } : {}),
@@ -227,7 +258,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   const changeTypes = [...messageTypes, 'm.reaction', 'm.room.redaction'];
   const timelineTypes = [...stateTypes, ...changeTypes];
   const filter = JSON.stringify({ presence: { types: [] }, account_data: { types: [] }, room: {
-    account_data: { types: ['m.fully_read'] }, ephemeral: { types: [] }, state: { types: stateTypes },
+    account_data: { types: ['m.fully_read'] }, ephemeral: { types: ['m.receipt'] }, state: { types: stateTypes },
     timeline: { types: timelineTypes, limit: 30 },
   } });
   let backfillAfter = '';
@@ -288,6 +319,17 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
             const target = validEvent(content.redacts) ? content.redacts : event.redacts;
             if (validEvent(target)) room.redactions = [...new Set([...(room.redactions ?? []),target])].slice(-256);
           }
+          if (event.type === 'm.room.member' && typeof event.state_key === 'string' && userId.test(event.state_key)) {
+            const reader = event.state_key;
+            if (content.membership === 'join') {
+              const name = text(content.displayname,96).toWellFormed().replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu,' ').trim();
+              (room.members ??= {})[reader] = name || reader;
+            }
+            else if (['leave','ban'].includes(content.membership)) {
+              delete room.members?.[reader];
+              for (const [key,r] of Object.entries(room.positions ?? {})) if (r.reader === reader) delete room.positions[key];
+            }
+          }
           if (event.type === 'm.room.name' && event.state_key === '') room.title = text(content.name, 200);
           if (event.type === 'm.room.create' && event.state_key === '') room.space = content.type === 'm.space';
           if (event.type === 'm.room.encryption' && event.state_key === '') room.encrypted = true;
@@ -296,10 +338,16 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
             delete room.bridges[key];
             const protocol = content.protocol?.id;
             if (typeof protocol === 'string' && protocol.length > 0 && protocol.length <= 256 && text(content.channel?.id, 500)) {
-              room.bridges[key] = { protocol, ...(linePacks && { sender: event.sender }), title: text(content.channel.displayname, 200),
+              room.bridges[key] = { protocol, sender: event.sender, bot: text(content.bridgebot,255), title: text(content.channel.displayname, 200),
                 kind: ['direct', 'group'].includes(content.channel.type) ? content.channel.type : '' };
             }
           }
+        }
+        mergePositions(id, room, joined.ephemeral?.events);
+        const old = snapshot.rooms[id];
+        if (!old || room.readEvent !== old.readEvent || JSON.stringify(room.positions) !== JSON.stringify(old.positions) ||
+            JSON.stringify(room.members) !== JSON.stringify(old.members) || JSON.stringify(room.bridges) !== JSON.stringify(old.bridges)) {
+          room.receiptRevision = Math.max(Date.now(), (old?.receiptRevision ?? 0)+1);
         }
         rooms[id] = room;
         if ((visible(snapshot.rooms[id]) || visible(room)) && JSON.stringify(snapshot.rooms[id]) !== JSON.stringify(room)) reset = true;
@@ -324,11 +372,12 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
       if (ownerScope) for (const [id, room] of Object.entries(rooms)) {
         if (!visible(room) || !isLine(room) || room.ownerScope === ownerScope) continue;
         room.ownerScope = ownerScope;
+        room.receiptRevision = Math.max(Date.now(), (room.receiptRevision ?? 0)+1);
         if (!changed.has(id)) room.historyRevision = Math.max(Date.now(), (room.historyRevision ?? 0) + 1);
         changed.add(id);
       }
       if (await backfillActivity(rooms)) reset = true;
-      const next = { scope, includesReadMarkers: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
+      const next = { scope, includesReadMarkers: true, includesPublicPositions: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;
       try {
         await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: 'wx', flush: true });
@@ -510,10 +559,16 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     list(after) {
       if (after !== undefined && !roomId.test(after)) throw problem(400, 'Invalid conversation cursor.');
       if (!snapshot.updatedAt) throw problem(503, 'Matrix conversations unavailable.');
-      const page = Object.keys(snapshot.rooms).sort().filter(id => !after || id > after)
-        .map(id => view(id, snapshot.rooms[id])).filter(Boolean).slice(0, 101);
-      const conversations = page.slice(0, 100);
-      return { conversations, next: page.length > 100 ? conversations.at(-1).id : null, stale: !available, updatedAt: snapshot.updatedAt };
+      const page = Object.keys(snapshot.rooms).sort().filter(id => (!after || id > after) && visible(snapshot.rooms[id]))
+        .slice(0,101).map(id => view(id,snapshot.rooms[id]));
+      const conversations = [];
+      let bytes = 0;
+      for (const row of page) {
+        bytes += Buffer.byteLength(JSON.stringify(row));
+        if (conversations.length === 100 || (conversations.length && bytes > 512*1024)) break;
+        conversations.push(row);
+      }
+      return { conversations, next: page.length > conversations.length ? conversations.at(-1).id : null, stale: !available, updatedAt: snapshot.updatedAt };
     },
     async history(id, from, input = {}) {
       const documents = selectors(input).format === docFormat;

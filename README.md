@@ -41,6 +41,14 @@ opening history and syncing never send read receipts. On a verified writable
 account, explicit `mess.read` posts `m.read`, `m.read.private` and `m.fully_read`
 together for the selected room event. This is public; bridge forwarding depends
 on the bridge. Room sync supplies `readEvent` from `m.fully_read`.
+
+`mess.conversations` also returns `receiptRevision`, `receiptGroup` and a
+`receipts` snapshot of other participants' public `m.read` positions. Each
+row carries `reader`, `name`, `event` and `scope` (empty for unthreaded,
+`main`, or a thread root event ID). The first sync after upgrading replaces
+the old filter's cursor to establish a baseline. Receipt-only updates do not
+advance `historyRevision`. Missing positions are not evidence of unread mail
+or messages, and provider support varies.
 Conversations expose the last observed message time as `timestamp` (Unix
 milliseconds) so HELM can sort by recency. Edits, reactions, and read markers
 aren't new messages. Older snapshots backfill these timestamps in bounded
