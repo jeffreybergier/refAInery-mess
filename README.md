@@ -197,7 +197,7 @@ Mail search still uses sender, subject or (for pimdir) indexed body text,
 with history bounds and incomplete coverage when available. A reading body
 prefers useful converted HTML, then literal plain text; attachments are outside
 the body. No mail route returns original HTML or offers remote image loading.
-Inline image descriptions are inert. Explicit attachments up to 4 MiB remain
+Inline image descriptions are inert. Explicit incoming attachments up to 25 MiB remain
 available through the existing exact-message download route. Old non-document
 callers may use the legacy plain projection, but must opt in for HTML-only
 mail. Draft, review and queue still handle plain text, not display Markdown.

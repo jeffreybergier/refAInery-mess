@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
-import { brief, discoverMailboxes, exactMail, fail, opt, outboxMail, readMail, searchMail, triageMail, valid } from './mail-client.mjs';
+import { brief, discoverMailboxes, exactMail, fail, maxAttachment, opt, outboxMail, readMail, searchMail, triageMail, valid } from './mail-client.mjs';
 import { htmlQuote, needsHtmlQuote } from './mail-document.mjs';
 import { mailThread } from './mail-thread.mjs';
 
@@ -19,13 +19,16 @@ function cli({ executable, config }) {
   if (!pathOK(executable) || !pathOK(config)) throw fail(503);
   return (args, input = '') => new Promise((resolve, reject) => {
     const child = spawn(executable, ['--config', config, '--json', ...args], { stdio: ['pipe', 'pipe', 'ignore'] });
+    // Only an explicit part download needs base64 plus JSON envelope space.
+    const limit = args[0] === 'attachment' && args[1] === 'download'
+      ? 4 * Math.ceil(maxAttachment / 3) + 64 * 1024 : 8 * 1024 * 1024;
     const chunks = [];
     let size = 0, stopped;
     const timer = setTimeout(() => stop(503), 8000);
     function stop(status) { stopped ??= status; child.kill('SIGKILL'); }
     child.stdout.on('data', chunk => {
       size += chunk.length;
-      if (size > 8 * 1024 * 1024) stop(413);
+      if (size > limit) stop(413);
       else if (!stopped) chunks.push(chunk);
     });
     child.stdin.on('error', () => {}); // An early CLI exit is handled by close.

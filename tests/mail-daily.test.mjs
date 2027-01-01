@@ -5,7 +5,7 @@ import { createMail } from '../source/mail.mjs';
 const target = { account: 'local', mailbox: 'imap/Inbox', id: '-message' };
 const text = 'x'.repeat(79999) + '🙂' + 'tail';
 const coverage = { complete: false, since: '2026-01-01T00:00:00Z', until: null, bodiless: 3, behind: 1 };
-function fixture() {
+function fixture(size = 3, actual = size) {
   const calls = [];
   const folders = [{ id: target.mailbox, role: 'inbox', coverage: { since: coverage.since, until: null } },
     { id: 'imap/Old Mail', role: 'archive' }, { id: 'imap/Trash', role: 'trash' }];
@@ -18,10 +18,10 @@ function fixture() {
         { hits: [{ id: target.id, mailboxes: [target.mailbox] }, { id: 'elsewhere', mailboxes: ['other'] }], nextPage: 'opaque', coverage };
       case 'envelope search': return { envelopes: [{ id: 'remote-hit' }], nextPage: null };
       case 'message read': return { id:args.at(-1), text, html: '<img src="https://example.test/pixel">', flags: [{ iana: 'flagged' }], parts: [
-        { id: '1', role: 'body', mime: 'text/plain' }, { id: '2', role: 'attachment', mime: 'text/html', filename: 'doc.html', size: 3 },
+        { id: '1', role: 'body', mime: 'text/plain' }, { id: '2', role: 'attachment', mime: 'text/html', filename: 'doc.html', size },
         { id: '3', role: 'attachment', size: 99_000_000 },
       ] };
-      case 'attachment download': return { id: '2', data: 'AAEC', size: 3 };
+      case 'attachment download': return { id: '2', data: actual === 3 ? 'AAEC' : Buffer.alloc(actual).toString('base64'), size: actual };
       case 'flag add': case 'flag remove': case 'message move': return { count: 1, queued: true, errors: [] };
       default: throw new Error('Unexpected CLI call');
     }
@@ -51,6 +51,14 @@ test('body search stays in scope, preserves cursor and reports incomplete covera
   folders[0].coverage = { since: null, until: null };
   assert.equal((await full('search', { ...target, field: 'body', query: 'nothing' })).coverage.complete, true);
   await assert.rejects(mail('search', { ...target, field: 'body', query: 'x" or folder:"y' }), { status: 400 });
+});
+
+test('incoming attachment ceiling checks metadata and actual bytes independently', async () => {
+  const limit = 25 * 1024 * 1024, part = { ...target, part: '2' };
+  const ok = await fixture(limit).mail('attachment', part);
+  assert.equal(Buffer.byteLength(ok.data, 'base64'), limit);
+  await assert.rejects(fixture(limit + 1).mail('attachment', part), { status: 413 });
+  await assert.rejects(fixture(1, limit + 1).mail('attachment', part), { status: 413 });
 });
 
 // @relation(RF-SW-MAIL-005, scope=line, role=Test)

@@ -9,7 +9,8 @@ const hasFlag = (row, name) => row.flags?.some(flag => flag.iana === name) === t
 export const brief = row => ({ id: row.id, subject: row.subject, from: row.from, to: row.to,
   date: row.date, seen: hasFlag(row, 'seen'), flagged: hasFlag(row, 'flagged') });
 
-const textPage = 80000, maxAttachment = 4 * 1024 * 1024;
+const textPage = 80000;
+export const maxAttachment = 25 * 1024 * 1024;
 const date = value => valid(value, 64) && Number.isFinite(Date.parse(value)) ? value : null;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const bounds = row => ({ since: date(row.since), until: date(row.until) });
@@ -109,6 +110,7 @@ export async function readMail(run, target, action, p) {
     if (result.id !== part.id || typeof result.data !== 'string' || !Number.isSafeInteger(result.size) || result.size < 0) throw fail(503);
     if (result.size > maxAttachment || result.data.length > Math.ceil(maxAttachment / 3) * 4) throw fail(413);
     const bytes = Buffer.from(result.data, 'base64');
+    if (bytes.length > maxAttachment) throw fail(413);
     if (bytes.length !== result.size || bytes.toString('base64') !== result.data) throw fail(503);
     return { name: part.name, data: result.data };
   }
