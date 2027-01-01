@@ -5,7 +5,7 @@ read-only iMessage adapter. MESS can run off-Mac and invoke `imsg` via SSH on
 the Mac that owns the Messages store. It doesn't open the Messages database
 itself or require myMessages or a custom Mac service. That probe has no listener
 or NOC endpoint and does not start a watcher or open a cache. Separately, the
-read-only Matrix service connects to NOC's internal module hub.
+Matrix service connects to NOC's internal module hub. Sending is opt-in.
 
 ## Run
 
@@ -52,6 +52,39 @@ redaction list prevents a stale response from reviving recently withdrawn
 content or artwork across a restart. The home/bridge retention policy is
 separate. `REFAINERY_MESS_CONFIG_DIR` and
 `REFAINERY_MESS_STATE_DIR` may point at isolated test directories.
+
+### Sending a local still image (opt-in)
+
+On a verified writable Matrix account (`sendUser` and `sendText: true`),
+add `"sendImage": true` to the top level of the private `matrix.json` and
+restart MESS when idle. It defaults to false. `sendImage` on a conversation
+reflects current eligibility, not a promise that a particular bridge can
+deliver attachments. No LINE packs or provider labels are required. The
+room must still be joined, unencrypted and current at upload and dispatch.
+
+Use `mess-send-image` from the sibling NOC checkout (see its README). The
+client reads the file. No client-supplied path or URL is opened by MESS.
+One JPEG, PNG or HEIC still up to 8 MiB is accepted per command. With the
+same tools as display images below, MESS corrects orientation, strips
+metadata including GPS, resizes without enlargement to a 2048-pixel long
+edge and uploads JPEG or PNG, preserving PNG transparency. The output must
+fit both 8 MiB and any smaller advertised Matrix limit. This is not a
+byte-for-byte original file transfer. No captions or animation.
+
+Two image operations may run concurrently, independently of other requests.
+Each codec process is limited to 512 MiB pixel memory, 1.5 GiB address space,
+4 CPU seconds and 5 seconds elapsed. The private `outbound-image-scratch`
+directory in MESS state is disposable and cleaned on restart. Matrix config,
+upload and event requests time out after 2, 15 and 4 seconds respectively;
+image operation replies from Matrix are capped at 64 KiB each.
+
+The private seven-day outbox records the original byte digest before upload
+and the uploaded Matrix reference and event content before room dispatch,
+not the image bytes. An interrupted upload may leave unused Matrix media but
+never triggers a second upload. An interrupted event submission stays unknown
+until an exact echo arrives. Do not issue a new operation to resolve uncertainty.
+Only Matrix acceptance is reported. Live LINE, iMessage and MMS delivery must
+be verified separately with approved recipients.
 
 ### HELM display images
 

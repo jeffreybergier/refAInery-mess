@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { openOutbox } from './outbox.mjs';
-import { openDisplayCache } from './display.mjs';
+import { openDisplayCache, prepareImage } from './display.mjs';
 import { artworkPayload, linePackBridge, openLinePacks } from './line-packs.mjs';
 import { bounded, docFormat, documentPage, nonReady, selectors } from './document-wire.mjs';
 import { inlineIndex, mediaBytes, mediaInfo, messageTypes, project, redacted, refFor, relation, staleEdit, validEvent, text, problem } from './rich-matrix.mjs';
@@ -31,13 +31,13 @@ export class MatrixIdentityError extends Error {
   constructor() { super('Matrix send identity is unverified.'); }
 }
 
-export async function openMatrixReader({ base, token, sources = [], stateFile, outboxFile, sendUser, sendText = false, waitForMatrix,
+export async function openMatrixReader({ base, token, sources = [], stateFile, outboxFile, sendUser, sendText = false, sendImage = false, imageScratch, waitForMatrix,
   linePacks, packsFile, packBridge, displayFile, fetch: request = globalThis.fetch }) {
   const origin = new URL(base);
   if (origin.origin !== base || origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1') {
     throw new Error('Expected a private IPv4 loopback Matrix origin.');
   }
-  if (typeof token !== 'string' || !token || /\s/u.test(token) || typeof sendText !== 'boolean' || !Array.isArray(sources) ||
+  if (typeof token !== 'string' || !token || /\s/u.test(token) || typeof sendText !== 'boolean' || typeof sendImage !== 'boolean' || !Array.isArray(sources) ||
       sources.some(source => !source || !['provider', 'account', 'protocol'].every(key =>
         typeof source[key] === 'string' && source[key].length > 0 && source[key].length <= 256))) {
     throw new Error('Invalid Matrix reader configuration.');
@@ -59,7 +59,12 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     if (saved.scope === scope && saved.includesReadMarkers && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
-  async function query(path, params, { timeout = 4000, method = 'GET', body, prefix = route } = {}) {
+  async function imageReply(response) {
+    try { return JSON.parse((await mediaBytes(response, true, 65536)).toString('utf8')); }
+    catch { throw problem(503); }
+  }
+
+  async function query(path, params, { timeout = 4000, method = 'GET', body, prefix = route, image = false } = {}) {
     const url = new URL(prefix + path, origin);
     url.search = new URLSearchParams(params);
     try {
@@ -67,12 +72,13 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}) },
         ...(method !== 'GET' ? { body: JSON.stringify(body ?? {}) } : {}), redirect: 'error', signal: AbortSignal.timeout(timeout) });
       if (!response.ok) {
+        if (image) await response.body?.cancel().catch(() => {});
         const error = problem(response.status === 404 ? 404 : 503, 'Matrix request unavailable.');
         error.matrixStatus = response.status;
         error.definitelyRejected = [400, 401, 403, 404, 413, 429].includes(response.status);
         throw error;
       }
-      return await response.json();
+      return image ? await imageReply(response) : await response.json();
     } catch (error) {
       if (error.status) throw error;
       const failure = problem(503, 'Matrix request unavailable.');
@@ -84,6 +90,26 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   function canSend(room) {
     return !!outbox && visible(room) && available && Date.now() - snapshot.updatedAt < 30_000 && !room.encrypted;
   }
+
+  // @relation(RF-SW-MESS-022, scope=line, role=Implementation)
+  const canSendImage = room => sendImage && canSend(room);
+
+  // @relation(RF-SW-MESS-024, RF-SW-MESS-022, scope=range_start, role=Implementation)
+  async function imagePayload(id, photo) {
+    const {bytes, mime, w, h} = await prepareImage(photo.bytes, imageScratch);
+    const config = await query('/media/config', {}, { prefix:'/_matrix/client/v1', timeout:2000, image:true }).catch(() => null);
+    const max = config?.['m.upload.size'];
+    if (Number.isSafeInteger(max) && bytes.length > max) throw problem(413);
+    if (!canSendImage(snapshot.rooms[id])) throw problem(403);
+    const response = await request(new URL('/_matrix/media/v3/upload', origin), {
+      method:'POST', body:bytes, headers:{ Authorization:`Bearer ${token}`, 'Content-Type':mime },
+      redirect:'error', signal:AbortSignal.timeout(15000),
+    });
+    const url = (await imageReply(response))?.content_uri;
+    if (!refFor(url)) throw problem(503);
+    return {msgtype:'m.image', url, body:mime === 'image/png' ? 'image.png' : 'image.jpg', info:{mimetype:mime, size:bytes.length, w, h}};
+  }
+  // @relation(RF-SW-MESS-024, RF-SW-MESS-022, scope=range_end)
 
   const isLine = room => {
     const bridges = values(room?.bridges);
@@ -105,6 +131,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     const label = labels.get(bridge?.protocol);
     const mode = artworkMode(room);
     return { id, provider: label?.provider ?? 'matrix', account: label?.account ?? 'primary', sendText: canSend(room),
+      sendImage: canSendImage(room),
       // Display service only: preserve the provider/account on queued sends.
       ...(bridge?.protocol === 'imessage-sms' ? { service: 'sms' } : {}),
       historyRevision: room.historyRevision ?? 0,
@@ -163,8 +190,9 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     }
     outbox = openOutbox(outboxFile, {
       session, user: sendUser,
-      getTarget(id, selection) {
+      getTarget(id, selection, image) {
         const room = snapshot.rooms[id];
+        if (image) return canSendImage(room) ? { id } : null;
         if (!selection) return canSend(room) ? { id } : null;
         const mode = artworkMode(room);
         if (!mode) return null;
@@ -173,16 +201,25 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         if (mode === 'line' && !inline && selection[0].pack.startsWith('emoji-')) return null;
         return { id, mode, scope: packScope() };
       },
-      async dispatch(target, text, operationId, selection) {
+      // @relation(RF-SW-MESS-024, RF-SW-MESS-025, scope=range_start, role=Implementation)
+      async dispatch(target, text, operationId, selection, photo) {
         let payload;
-        try {
-          payload = await artworkPayload(text, selection, (...args) => packs.resolve(...args), target.mode);
-          if (selection && (artworkMode(snapshot.rooms[target.id]) !== target.mode || packScope() !== target.scope)) throw problem(403);
-        } catch (error) { error.definitelyRejected = true; throw error; }
+        if (photo) {
+          const content = await imagePayload(target.id, photo);
+          if (!canSendImage(snapshot.rooms[target.id])) throw problem(403);
+          photo.record(content);
+          payload = { type:'m.room.message', content };
+        } else {
+          try {
+            payload = await artworkPayload(text, selection, (...args) => packs.resolve(...args), target.mode);
+            if (selection && (artworkMode(snapshot.rooms[target.id]) !== target.mode || packScope() !== target.scope)) throw problem(403);
+          } catch (error) { error.definitelyRejected = true; throw error; }
+        }
         const event = await query(`/rooms/${encodeURIComponent(target.id)}/send/${payload.type}/${operationId}`, {},
-          { method: 'PUT', body: payload.content });
+          { method: 'PUT', body: payload.content, image: !!photo });
         return event?.event_id;
       },
+      // @relation(RF-SW-MESS-024, RF-SW-MESS-025, scope=range_end)
     });
   }
 
@@ -460,6 +497,10 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
     async send(params) {
       if (!outbox) throw problem(403, 'Sending is disabled.');
       return outbox.send(params);
+    },
+    async sendImage(params) {
+      if (!outbox) throw problem(403, 'Sending is disabled.');
+      return outbox.sendImage(params);
     },
     sendStatus(operationId) {
       if (!outbox) throw problem(403, 'Sending is disabled.');

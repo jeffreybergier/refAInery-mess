@@ -105,12 +105,12 @@ export function project(event, members, options = {}) {
   return { ...result, text:preview(result.text), document };
 }
 
-export async function mediaBytes(response, raw = false) {
+export async function mediaBytes(response, raw = false, limit = mediaLimit) {
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw problem(response.status === 404 ? 404 : 503);
   }
-  if (Number(response.headers.get('content-length')) > mediaLimit) {
+  if (Number(response.headers.get('content-length')) > limit) {
     await response.body.cancel();
     throw problem(413, 'Matrix media exceeds the preview limit.');
   }
@@ -121,7 +121,7 @@ export async function mediaBytes(response, raw = false) {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.length;
-      if (length > mediaLimit) throw problem(413, 'Matrix media exceeds the preview limit.');
+      if (length > limit) throw problem(413, 'Matrix media exceeds the preview limit.');
       parts.push(value);
     }
     const bytes = Buffer.concat(parts, length);

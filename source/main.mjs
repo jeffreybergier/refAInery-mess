@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { mkdir, open, lstat } from 'node:fs/promises';
+import { mkdir, open, lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -40,24 +40,25 @@ async function privateDirectory(path, create = false) {
   if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077)) throw new Error('Unsafe MESS directory.');
 }
 
-let publishChange;
+let publishChange, imagesInFlight = 0;
 function serve(reader, key, mail) {
   return new Promise(resolve => {
     const peer = socket = new WebSocket(`ws://127.0.0.1:${port}/modules/mess`, 'refainery.module.v2', {
-      headers: { Authorization: `Bearer ${key}` }, maxPayload: 16 * 1024, handshakeTimeout: 3000,
+      headers: { Authorization: `Bearer ${key}` }, maxPayload: 12 * 1024 * 1024, handshakeTimeout: 3000,
     });
     let registered = false, inFlight = 0, mailInFlight = 0;
     const send = (id, data) => {
       if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ jsonrpc: '2.0', id, ...data }), error => { if (error) peer.terminate(); });
     };
     const failure = status => ({ error: { code: -32000, message: 'MESS request unavailable.', data: { status } } });
-    peer.on('open', () => peer.send(JSON.stringify({ jsonrpc: '2.0', id: 'register', method: 'noc.register' })));
+    peer.on('open', () => peer.send(JSON.stringify({ jsonrpc: '2.0', id: 'register', method: 'noc.register', imageSend: 1 })));
     peer.on('error', () => peer.terminate());
     peer.on('close', () => { publishChange = undefined; resolve(); });
     peer.on('message', async (raw, binary) => {
       let message;
       try { if (!binary) message = JSON.parse(raw.toString()); } catch { /* Close on protocol error. */ }
       if (message?.jsonrpc !== '2.0' || typeof message.id !== 'string') return peer.terminate();
+      if (raw.length > 16 * 1024 && (!registered || message.method !== 'mess.sendImage')) return send(message.id, failure(413));
       if (!registered) {
         if (message.id !== 'register' || message.result?.registered !== true) return peer.terminate();
         registered = true;
@@ -67,6 +68,16 @@ function serve(reader, key, mail) {
         };
         return;
       }
+      // @relation(RF-SW-MESS-022, scope=range_start, role=Implementation)
+      if (message.method === 'mess.sendImage') {
+        if (imagesInFlight >= 2) return send(message.id, failure(503));
+        imagesInFlight++;
+        try { send(message.id, { result: await reader.sendImage(message.params) }); }
+        catch (error) { send(message.id, failure(error.status ?? 503)); }
+        finally { imagesInFlight--; }
+        return;
+      }
+      // @relation(RF-SW-MESS-022, scope=range_end)
       if (message.method === 'mess.mail') {
         if (!mail || mailInFlight >= 4) return send(message.id, failure(503));
         mailInFlight++;
@@ -103,9 +114,13 @@ try {
   await privateDirectory(state, true);
   const key = await secret(join(config, 'module.key'));
   if (!/^[a-f0-9]{64}$/u.test(key)) throw new Error('Invalid module credential.');
+  // The private state root belongs to this service. Discard interrupted codec scratch only.
+  const imageScratch = join(state, 'outbound-image-scratch');
+  await rm(imageScratch, { recursive:true, force:true });
+  await privateDirectory(imageScratch, true);
   let retryMs = 1000;
   const reader = await openMatrixReader({ ...JSON.parse(await secret(join(config, 'matrix.json'))),
-    token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json'), packsFile: join(state, 'line-packs.json'),
+    imageScratch, token: await secret(join(config, 'matrix.token')), stateFile: join(state, 'matrix-state.json'), packsFile: join(state, 'line-packs.json'),
     outboxFile: join(state, 'matrix-outbox.sqlite'), displayFile: join(state, 'display.sqlite'),
     waitForMatrix: async () => {
       if (retryMs === 1000) console.error('MESS waiting for Matrix to verify the send identity; retrying.');
