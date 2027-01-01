@@ -148,6 +148,23 @@ test('public receipt-only sync moves one reader per scope without changing histo
   assert.deepEqual(reopened.list().conversations[0].receipts.map(r=>r.scope),['','$root','main']);
 });
 
+test('iMessage metadata may be authored by the peer; only the declared bot is infrastructure', async t => {
+  const dir=await mkdtemp(join(tmpdir(),'mess-apple-marker-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const peer='@imessage_contact:test', bot='@apple-service:test';
+  const reader=await openMatrixReader({base:'http://127.0.0.1:18008',token:'fixture',stateFile:join(dir,'state'),
+    sources:[source('imessage')],fetch:async url=>{
+      if (url.pathname.endsWith('/whoami')) return Response.json({user_id:'@me:test'});
+      const events=[{type:'m.bridge',state_key:'portal',sender:peer,content:{protocol:{id:'imessage'},
+        bridgebot:bot,channel:{id:'direct-message'}}}];
+      return Response.json({next_batch:'ok',rooms:{join:{[apple]:{state:{events},ephemeral:{events:[
+        {type:'m.receipt',content:{'$outgoing':{'m.read':{[peer]:{ts:12},[bot]:{ts:13}}}}}
+      ]}}}}});
+    }});
+  await reader.sync();
+  assert.deepEqual(reader.list().conversations[0].receipts.map(r=>r.reader),[peer]);
+});
+
 test('only explicit Read advances both receipts and the synced marker for the exact room event', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mess-receipts-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

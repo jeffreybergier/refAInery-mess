@@ -56,7 +56,14 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   try {
     const saved = JSON.parse(await readFile(stateFile, 'utf8'));
     // A cursor from the old filter would omit pre-existing read markers.
-    if (saved.scope === scope && saved.includesPublicPositions && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) snapshot = saved;
+    if (saved.scope === scope && saved.includesPublicPositions && cursorOK(saved.since) && saved.rooms && Number.isFinite(saved.updatedAt)) {
+      snapshot = saved;
+      // Clients may have cached an empty position set when the portal creator
+      // was also the reader. Republish that projection without replaying history.
+      if (!saved.includesPeerAuthors) for (const room of values(saved.rooms)) {
+        if (room.positions) room.receiptRevision = Math.max(Date.now(), (room.receiptRevision ?? 0)+1);
+      }
+    }
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 
   async function imageReply(response) {
@@ -126,7 +133,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
   // @relation(RF-SW-MESS-018, scope=line, role=Implementation)
   function remote(room, reader) {
     return identity && reader !== identity && reader !== linePacks?.bot &&
-      !/^@(line|imessage)bot:/.test(reader) && !values(room.bridges).some(b => b.sender === reader || b.bot === reader) &&
+      !/^@(line|imessage)bot:/.test(reader) && !values(room.bridges).some(b => b.bot === reader) &&
       !(isLine(room) && (!packs?.selfSender() || reader === packs.selfSender()));
   }
   function positions(room) {
@@ -377,7 +384,7 @@ export async function openMatrixReader({ base, token, sources = [], stateFile, o
         changed.add(id);
       }
       if (await backfillActivity(rooms)) reset = true;
-      const next = { scope, includesReadMarkers: true, includesPublicPositions: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
+      const next = { scope, includesReadMarkers: true, includesPublicPositions: true, includesPeerAuthors: true, since: reply.next_batch, updatedAt: Date.now(), rooms, invites };
       const temp = `${stateFile}.${randomUUID()}.tmp`;
       try {
         await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: 'wx', flush: true });
