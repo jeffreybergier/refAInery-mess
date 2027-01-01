@@ -97,7 +97,7 @@ export async function readMail(run, target, action, p) {
     document ??= selectMail(row, options).document;
     if (action === 'content') return {document};
     const result = { ...brief(row ?? {id:p.id}), to: row?.headers?.to ?? [], cc: row?.headers?.cc ?? [],
-      attachments: row ? attachments(row) : [], document };
+      ...(row ? {attachments: attachments(row)} : {}), document };
     return bounded(result, [result]);
   }
   if (action === 'attachment') {

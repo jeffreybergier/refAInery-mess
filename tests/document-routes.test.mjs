@@ -12,7 +12,7 @@ const sources = load('sources'), wire = load('wire');
 const { owner } = wire.exchanges.mail;
 const format = 'doc-v1';
 const otherBox = 'archive-other';
-function mailFixture() {
+function mailFixture(threadSize=1) {
   const calls = [];
   const from = {email:'sender@example.invalid'};
   const meta = {id:owner.id, subject:'*Literal subject*', from:[from], date:new Date().toISOString()};
@@ -25,7 +25,7 @@ function mailFixture() {
     const account = option('account'), mailbox = option('mailbox'), id = args.at(-1);
     if (args[0] === 'account') return {accounts:[owner.account,'demo-b'].map(name=>({name,backends:['pimdir']}))};
     if (args[0] === 'pimdir' && args[1] === 'mailbox') return {mailboxes:[{id:owner.mailbox},{id:otherBox, role:'sent'}]};
-    if (args[0] === 'pimdir' && args[1] === 'thread') return {count:1, hits:[{...meta, messageId:'<not-the-read-id>', mailboxes:[owner.mailbox]}]};
+    if (args[0] === 'pimdir' && args[1] === 'thread') return {count:threadSize, hits:Array.from({length:threadSize},()=>({...meta, messageId:'<not-the-read-id>', mailboxes:[owner.mailbox]}))};
     if (args[0] === 'envelope') return {envelopes:[meta],total:1};
     if (args[0] === 'attachment') return {id,size:3,data:'VGVh'};
     if (args[1] === 'read') {
@@ -42,6 +42,15 @@ function mailFixture() {
   return {mail,calls,primary,meta};
 }
 
+test('large attachment lists never displace thread documents or imply no attachments', async () => {
+  const {mail,primary}=mailFixture(24);
+  primary.parts=Array.from({length:100},(_,i)=>({...primary.parts[0],id:String(i),filename:'x'.repeat(480)}));
+  const result=await mail('thread',{account:owner.account,id:'thread-fixture',format});
+  assert.ok(Buffer.byteLength(JSON.stringify(result))<=1024*1024);
+  assert.ok(result.messages.some(m=>m.attachments===undefined));
+  assert.ok(result.messages.every(m=>m.document.state==='ready' && (!m.attachments || m.attachments.length===100)));
+});
+
 // @relation(RF-SW-TEST-MESS-DOC-002, RF-SW-TEST-MAIL-DOC-001, scope=line, role=Test)
 test('read, native thread, sync and exact content agree without exposing raw alternatives', async () => {
   const {mail,calls} = mailFixture();
@@ -50,6 +59,9 @@ test('read, native thread, sync and exact content agree without exposing raw alt
   assert.deepEqual(document, wire.exchanges.mail.result.document);
   const thread = await mail('thread',{account:owner.account,id:'thread-fixture',format});
   assert.deepEqual([thread.messages[0].id, thread.messages[0].mailbox,thread.messages[0].document],[owner.id,owner.mailbox,document]);
+  assert.deepEqual(thread.messages[0].attachments,[{id:'p1',name:'receipt.txt',mime:'text/plain',size:3,tooLarge:false}]);
+  assert.ok(!calls.some(({args}) => args[0] === 'attachment'));
+  assert.equal((await mail('read',{...query,id:'pending'})).attachments,undefined);
   const legacy = await mail('sync');
   const manifest = await mail('sync',{format,since:legacy.revision});
   assert.notEqual(manifest.revision,legacy.revision);
